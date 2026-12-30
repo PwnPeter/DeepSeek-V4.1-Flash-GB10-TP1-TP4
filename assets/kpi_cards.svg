@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="154" viewBox="0 0 880 154">
+  <title>Prompt 100K (TP4): 7,871 tok/s &#183; Decode (1 user, TP4): 81.5 tok/s &#183; Decode (8 users, TP4): 420.1 tok/s &#183; 100K Context (TP4 C4): 194.3 tok/s</title>
+  <g fill="#161b22" stroke="#30363d" stroke-width="1">
+    <rect x="0.5" y="6.5" width="207" height="141" rx="12"/>
+    <rect x="224.5" y="6.5" width="207" height="141" rx="12"/>
+    <rect x="448.5" y="6.5" width="207" height="141" rx="12"/>
+    <rect x="672.5" y="6.5" width="207" height="141" rx="12"/>
+  </g>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <g font-size="12.5" font-weight="500" fill="#8b949e">
+      <text x="20" y="34">Prompt 100K (TP4)</text>
+      <text x="244" y="34">Decode (1 user, TP4)</text>
+      <text x="468" y="34">Decode (8 users, TP4)</text>
+      <text x="692" y="34">100K Context (TP4)</text>
+    </g>
+    <g font-size="31" font-weight="700" fill="#f0f6fc">
+      <text x="20" y="76">7,871<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="244" y="76">81.5<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="468" y="76">420.1<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="692" y="76">194.3<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+    </g>
+    <g font-size="11.5" font-weight="500" fill="#3fb950">
+      <text x="20" y="108">8,118 @ 80K &#183; TP3: 5,772</text>
+      <text x="244" y="108">141.9 code &#183; 152.7 greedy</text>
+      <text x="468" y="108">C4: 274.1 &#183; TP3 C4: 184.7</text>
+      <text x="692" y="108">C4 +12.1% &#183; C1: 78.8</text>
+    </g>
+    <g font-size="11.5" font-weight="500" fill="#8b949e">
+      <text x="20" y="128">138.7K ctx &#183; 2-cable TP3</text>
+      <text x="244" y="128">TP3: 53.1 &#183; 84.8 code</text>
+      <text x="468" y="128">+1.4% C8 &#183; +1.6% C4 stock</text>
+      <text x="692" y="128">TP3: 56.4 (+9.4%) &#183; Vision</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,21 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Compiled native extensions & generated host mount manifests
+*.so
+*.o
+*.cubin
+*.ptx
+overlay/native/
+overlay/mounts.txt
+
+# Local cluster configs, logs, benchmark outputs & scratch
+*.local.json
+*.local.env
+.env
+results/
+*.log
+*.flag
+.DS_Store

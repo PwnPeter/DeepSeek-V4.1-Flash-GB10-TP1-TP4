@@ -1,0 +1,55 @@
+DeepSeek V4.1 Flash on NVIDIA DGX Spark GB10 (TP3 & TP4) — 100% Native Weights
+Copyright (c) 2026 PwnPeter
+
+All custom SM 12.1a CUDA kernels, 2-bit Lloyd-Max G64 draft vocabulary screening
+and Top-32 exact native rescoring, lossless FP8 Strands decode GEMV, 8-way
+scan-resistant SLRU Disk-Engram row caching, 32-slot io_uring O_DIRECT loader
+tuning, per-request CopySuffix verbatim matching and adaptive verification
+arbiter, switchless 2-cable open-chain TP3 (net-sircl) runtime integration and
+packed MXFP8 wire codec, build/launch/benchmark scripts, test suites, visual
+assets, and documentation in this repository are Copyright (c) 2026 PwnPeter.
+
+Under the Apache License, Version 2.0 (Sections 4(c) and 4(d)), any
+redistribution or derivative work MUST retain this NOTICE file and preserve
+the attribution to PwnPeter and the upstream projects listed below.
+
+Trademarks: The NVIDIA, DGX Spark, and DeepSeek names and logos shown in
+assets/ belong to their respective owners. They identify the supported
+hardware and model only and do not imply sponsorship or endorsement.
+
+================================================================================
+Upstream & Third-Party Notices
+================================================================================
+
+This repository contains no model weights and no precompiled binary artifacts.
+Official checkpoint weights for deepseek-ai/DeepSeek-V4.1-Flash-1214 are
+distributed separately under DeepSeek AI's model license.
+
+Built upon and compatible with the following open-source upstream projects:
+
+- christopherowen/spark-ds41f (Apache-2.0):
+  Base spark-ds41f:1107 container runtime, TileLang serving integration,
+  Disk-Engram reader, O_DIRECT loader, and DSpark speculative decoding layout.
+  https://github.com/christopherowen/spark-ds41f
+
+- vLLM (Apache-2.0):
+  Core vLLM v1 model runner, distributed communicators, and speculative
+  decoding interfaces extended by the bind-mount overlay in overlay/.
+  https://github.com/vllm-project/vllm
+
+- FujitsuPolycom/net-sircl (Apache-2.0):
+  Switchless direct-cabled NCCL network plugin and fabric-tool used for
+  2-cable open-chain TP3 hardware relay across ConnectX-7 NICs.
+  https://github.com/FujitsuPolycom/net-sircl
+
+- christopherowen/dgx-spark-networking / Sparknet (Apache-2.0):
+  Switchless one-shot RoCEv2 collectives for 4-node DGX Spark rings.
+  https://github.com/christopherowen/dgx-spark-networking
+
+- TileLang (Apache-2.0):
+  SM 12.1a TileLang kernel compilation and PDL-chained vocabulary/collective
+  primitives.
+
+- local-inference-lab/b12x (Apache-2.0):
+  Original O_DIRECT bounce-ring checkpoint loader design extended in
+  overlay/direct_io/.
