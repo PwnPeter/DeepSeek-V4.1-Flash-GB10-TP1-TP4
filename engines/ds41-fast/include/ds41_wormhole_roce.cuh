@@ -180,13 +180,6 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
     const int lane     = tid & 31;
     const int g        = lane >> 2;
     const int t        = lane & 3;
-    const int a_lane_r = lane & 15;
-    const int a_lane_c = lane >> 4;
-    const int ep_r     = tid >> 3;
-    const int ep_sub   = tid & 7;
-
-    const uint64_t ef = evict_first_pol();
-    const uint64_t el = evict_last_pol();
 
     __shared__ __align__(16) uint4    smA[M_TILE][SM_A_STRIDE];
     __shared__ __align__(16) uint32_t smSFA[M_TILE][5];
@@ -229,8 +222,7 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
         l2_combine_ptr = tx_out_ptr;
     }
 
-    const int col_w    = warp_id * 8 + g;
-    const int local_c0 = warp_id * 8 + t * 2;
+    const int col_w = warp_id * 8 + g;
 
     bool pdl_waited = false;
     uint32_t waited_shared_wave_mask = 0u;
@@ -272,9 +264,6 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
         const int n_cta_base = nt * N_CTA;
         if (n_cta_base >= N) continue;
 
-        const int subq       = (TX_LAYOUT == WormholeTxLayout::WAVE_SUBQ_MAJOR) ? (nt_in_wave / NTILES_PER_SUBQ) : 0;
-        const int nt_in_subq = (TX_LAYOUT == WormholeTxLayout::WAVE_SUBQ_MAJOR) ? (nt_in_wave - subq * NTILES_PER_SUBQ) : 0;
-
         const int p0    = expert_offs[ei];
         const int p1    = expert_offs[ei + 1];
         const int m_cnt = p1 - p0;
@@ -296,7 +285,7 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
         for (int m_off = 0; m_off < m_cnt; m_off += M_TILE) {
             const int m_valid   = min(M_TILE, m_cnt - m_off);
             const int m_sub_act = HALF_M ? 1 : ((m_valid + 15) >> 4);
-            const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
+            const bool last_m   = (m_off + M_TILE >= m_cnt);
 
             if constexpr (FUSE_COMBINE) {
                 if (tid < m_valid) {
@@ -306,6 +295,7 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
             }
 
             auto issue_nl = [&](int nl_idx, uint4 wreg[BURST_ITERS]) {
+                const uint64_t w_pol = last_m ? evict_first_pol() : evict_last_pol();
                 const int n_tile = n_cta_base + nl_idx * 32;
                 const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
                     w2_e + static_cast<size_t>(n_tile) * W2_ROW_BYTES);
@@ -388,16 +378,11 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
                 }
             }
 
-            uint32_t sfa[M_SUB][5];
+            int sfa_sr[M_SUB];
             #pragma unroll
             for (int ms = 0; ms < M_SUB; ++ms) {
-                if (ms < m_sub_act) {
-                    const int r0 = ms * 16 + g;
-                    const int sr = HALF_M ? g : ((t & 1) ? (r0 + 8) : r0);
-                    sfa[ms][0] = smSFA[sr][0]; sfa[ms][1] = smSFA[sr][1];
-                    sfa[ms][2] = smSFA[sr][2]; sfa[ms][3] = smSFA[sr][3];
-                    sfa[ms][4] = smSFA[sr][4];
-                }
+                const int r0 = ms * 16 + g;
+                sfa_sr[ms] = HALF_M ? g : ((t & 1) ? (r0 + 8) : r0);
             }
 
             #pragma unroll 1
@@ -410,8 +395,8 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
                 for (int ms = 0; ms < M_SUB; ++ms) d0[ms] = d1[ms] = d2[ms] = d3[ms] = 0.0f;
 
                 const int sf_row = nl * 32 + col_w;
-                const uint32_t sf0 = smSFB[sf_row][0], sf1 = smSFB[sf_row][1],
-                               sf2 = smSFB[sf_row][2], sf3 = smSFB[sf_row][3], sf4 = smSFB[sf_row][4];
+                const int a_lane_r = lane & 15;
+                const int a_lane_c = lane >> 4;
 
                 auto step_kb = [&](auto bid_tag, int kb, uint32_t sfb_pk, int q_idx) {
                     constexpr int bid = decltype(bid_tag)::value;
@@ -430,28 +415,21 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
                             ldmatrix_x4(a0, a1, a2, a3, &smA[ar][ac ^ (ar & 7)]);
                             if constexpr (HALF_M) { a1 = 0u; a3 = 0u; }
                             mma_m16n8k32_e4m3_e2m1_bid<bid>(d0[ms], d1[ms], d2[ms], d3[ms],
-                                                            a0, a1, a2, a3, b0, b1, sfa[ms][q_idx], sfb_pk);
+                                                            a0, a1, a2, a3, b0, b1, smSFA[sfa_sr[ms]][q_idx], sfb_pk);
                         }
                     }
                 };
 
-                step_kb(std::integral_constant<int, 0>{},  0, sf0, 0);
-                step_kb(std::integral_constant<int, 1>{},  1, sf0, 0);
-                step_kb(std::integral_constant<int, 2>{},  2, sf0, 0);
-                step_kb(std::integral_constant<int, 3>{},  3, sf0, 0);
-                step_kb(std::integral_constant<int, 0>{},  4, sf1, 1);
-                step_kb(std::integral_constant<int, 1>{},  5, sf1, 1);
-                step_kb(std::integral_constant<int, 2>{},  6, sf1, 1);
-                step_kb(std::integral_constant<int, 3>{},  7, sf1, 1);
-                step_kb(std::integral_constant<int, 0>{},  8, sf2, 2);
-                step_kb(std::integral_constant<int, 1>{},  9, sf2, 2);
-                step_kb(std::integral_constant<int, 2>{}, 10, sf2, 2);
-                step_kb(std::integral_constant<int, 3>{}, 11, sf2, 2);
-                step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
-                step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
-                step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
-                step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t sfq = smSFB[sf_row][q];
+                    step_kb(std::integral_constant<int, 0>{}, q * 4 + 0, sfq, q);
+                    step_kb(std::integral_constant<int, 1>{}, q * 4 + 1, sfq, q);
+                    step_kb(std::integral_constant<int, 2>{}, q * 4 + 2, sfq, q);
+                    step_kb(std::integral_constant<int, 3>{}, q * 4 + 3, sfq, q);
+                }
                 if constexpr (K_BLKS == 18) {
+                    const uint32_t sf4 = smSFB[sf_row][4];
                     step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
                     step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
                 }
@@ -518,6 +496,10 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
                     }
                 }
 
+                const int local_c0 = warp_id * 8 + t * 2;
+                const int ep_r     = tid >> 3;
+                const int ep_sub   = tid & 7;
+                const uint64_t el  = evict_last_pol();
                 #pragma unroll
                 for (int ms = 0; ms < M_SUB; ++ms) {
                     const int r_cnt = HALF_M ? m_valid : min(16, max(0, m_valid - ms * 16));
@@ -549,7 +531,9 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
                                            static_cast<size_t>(tok) * kWormholeWaveCols +
                                            static_cast<size_t>(c_in_w);
                                 } else if constexpr (TX_LAYOUT == WormholeTxLayout::WAVE_SUBQ_MAJOR) {
-                                    const int c_in_q = nt_in_subq * N_CTA + nl * 32 + ep_sub * 4;
+                                    const int subq       = nt_in_wave / NTILES_PER_SUBQ;
+                                    const int nt_in_subq = nt_in_wave - subq * NTILES_PER_SUBQ;
+                                    const int c_in_q     = nt_in_subq * N_CTA + nl * 32 + ep_sub * 4;
                                     return static_cast<size_t>(wave * 4 + subq) * static_cast<size_t>(M) * kWormholeSubQuarterCols +
                                            static_cast<size_t>(tok) * kWormholeSubQuarterCols +
                                            static_cast<size_t>(c_in_q);
@@ -560,6 +544,7 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
 
                             const size_t l2_off = split_hbm_tx ? sh_off : calc_tx_off();
                             float4* l2_ptr = reinterpret_cast<float4*>(l2_combine_ptr + l2_off);
+                            const uint64_t ef = evict_first_pol();
                             float4 acc;
                             if (slot == 0u) {
                                 acc = (shared_out != nullptr)

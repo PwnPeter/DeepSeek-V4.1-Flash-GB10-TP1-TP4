@@ -10,7 +10,7 @@
 //   W2 on the GPU   [ columns 0..3839          ][ 3840..5119 ]
 //   network                                     [ wave 0      ][ wave 1 ]
 //
-// Three ranks have a cable per peer, so a wave is one FP32 write per peer: no relay, no reduce-scatter.
+// Each wave carries the original FP32 values. Rank 1 forwards the endpoints' waves on the open chain.
 // Both waves of a peer go through the same queue pairs in order. The flag of wave 1 therefore covers both,
 // and the GPU waits with the kernel it already uses for a one-hop all-reduce.
 //

@@ -9,6 +9,7 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3
 # With only two cables, put the middle host at rank 1 (e.g. A,B,D) and uncomment the next setting.
 # Use routed DS41_PEERS addresses for TCP control. Keep the four devices above on all ranks.
 # Rank 0 uses only next, rank 1 uses both, rank 2 uses only previous. Leave TP3_SWITCHED off.
+# Startup checks 2/4/2 active rails and TCP to rank 0 (base + 1, 101, 102) and rank 1 (base + 6).
 #DS41_TP3_CHAIN2=1
 # Without direct cables, with one port of each node on a RoCE switch: uncomment both lines and put the RoCE
 # addresses in DS41_PEERS, as in cluster.conf.example.
@@ -25,6 +26,9 @@ DS41_MIN_FREE_MIB=3072
 DS41_HEALTH_TIMEOUT=300
 # Images are on. DS41_VISION=0 is for text only.
 DS41_VISION=1
+# Replicate the full Vision pack on every rank. On the chain rank 1 forwards BF16 features to rank 2.
+# The default is RoCE when agreed. Uncomment to force TCP. Optional DS41_VISION_DP=1 goes in DS41_ENV.
+#DS41_TP3_VISION_ROCE=0
 
 # Keep the array on one line. The launcher adds DS41_ENABLE_TP3=1.
 # DS41_PREFILL_CHUNK: a node with too little free memory takes 8192 instead, and all of them use the smallest.

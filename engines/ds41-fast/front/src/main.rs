@@ -2760,6 +2760,7 @@ enum CompletionCause {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FrontendMetricsSnapshot {
+    capabilities: u64,
     prompt_tokens_total: u64,
     completed_ok: u64,
     completed_cancelled: u64,
@@ -2870,7 +2871,7 @@ impl FrontendMetrics {
 struct EngineDriver {
     max_model_len: usize,
     model_catalog: ModelCatalog,
-    vision_enabled: bool,
+    capabilities: u64,
     // The driver can run encoder jobs between steps (DS41_VISION_ASYNC).
     vision_async: bool,
     grammar_enabled: bool,
@@ -2924,7 +2925,6 @@ impl EngineDriver {
     ) -> Self {
         let info = engine.info();
         let max_model_len = info.max_model_len as usize;
-        let vision_enabled = (info.capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0;
         let vision_async = engine.supports_vision_async();
         let grammar_enabled = engine.supports_grammar_mask();
         let budget_enabled = engine.supports_free_tokens();
@@ -2966,7 +2966,7 @@ impl EngineDriver {
         Self {
             max_model_len,
             model_catalog,
-            vision_enabled,
+            capabilities: info.capabilities,
             vision_async,
             grammar_enabled,
             budget_enabled,
@@ -4733,7 +4733,7 @@ impl EngineBackend for EngineDriver {
     }
 
     fn vision_enabled(&self) -> bool {
-        self.vision_enabled
+        self.capabilities & ffi::DS41_CAP_VISION_PACK_1214 != 0
     }
 
     fn grammar_enabled(&self) -> bool {
@@ -4899,7 +4899,7 @@ impl EngineBackend for EngineDriver {
     }
 
     fn frontend_metrics_snapshot(&self) -> Option<FrontendMetricsSnapshot> {
-        Some(self.frontend_metrics.snapshot())
+        Some(FrontendMetricsSnapshot { capabilities: self.capabilities, ..self.frontend_metrics.snapshot() })
     }
 
     fn queue_depth(&self) -> u64 {
@@ -6831,6 +6831,17 @@ fn append_histogram_prometheus(
 /// Frontend request counters and latency histograms (`ds41-serve` pre-queue submit -> frontend token receipt).
 fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
     let mut out = String::with_capacity(2800);
+    if m.capabilities & ffi::DS41_CAP_TP3_CHAIN2 != 0 {
+        let bcast = if m.capabilities & ffi::DS41_CAP_VISION_PACK_1214 == 0 {
+            "off"
+        } else if m.capabilities & ffi::DS41_CAP_TP3_CHAIN2_VISION_ROCE != 0 {
+            "roce"
+        } else {
+            "tcp"
+        };
+        let _ = writeln!(out, "# HELP ds41_tp3_chain2_info Open TP3 chain and negotiated Vision broadcast.\n\
+            # TYPE ds41_tp3_chain2_info gauge\nds41_tp3_chain2_info{{vision_bcast=\"{bcast}\"}} 1");
+    }
     let _ = writeln!(
         out,
         "# HELP ds41_prompt_tokens_total Total prompt tokens admitted to the inference engine across HTTP API requests.\n\
@@ -8792,7 +8803,7 @@ fn serve_owned_http_request(
         3 => {
             let parsed = parse_body(req);
             let resp = match parsed {
-                Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root, driver.vision_enabled),
+                Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root, driver.vision_enabled()),
                 Err(err) => anthropic_invalid_error(&format!("invalid JSON: {err}")),
             };
             let _ = writer.write_all(resp.as_bytes());
@@ -20138,6 +20149,18 @@ sys.stdout.buffer.write(out.tobytes())
         }
         let res = drv.eval_prompt_logprobs(vec![10, 20], false, Duration::from_secs(2), &|| false);
         assert!(matches!(res, Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL))));
+    }
+
+    #[test]
+    fn chain2_metric_reports_negotiated_vision_broadcast() {
+        let mut m = FrontendMetricsSnapshot::default();
+        assert!(!format_frontend_prometheus(&m).contains("ds41_tp3_chain2_info"));
+        for (flag, name) in [(ffi::DS41_CAP_TP3_CHAIN2, "off"), (ffi::DS41_CAP_VISION_PACK_1214, "tcp"),
+                             (ffi::DS41_CAP_TP3_CHAIN2_VISION_ROCE, "roce")] {
+            m.capabilities |= flag;
+            assert!(format_frontend_prometheus(&m).contains(
+                &format!("ds41_tp3_chain2_info{{vision_bcast=\"{name}\"}} 1\n")));
+        }
     }
 
     #[test]

@@ -517,6 +517,27 @@ class ClusterStartCheckFwCliTests(unittest.TestCase):
         self.assertIn("check-fw dry-run: world_size=4", res.stdout)
         self.assertNotIn("SHOULD_NOT_RUN", res.stderr)
 
+    def test_chain_only_needs_used_ports(self):
+        cfg = ("DS41_HOSTS=(node-0 node-1 node-2)\nDS41_TP3_CHAIN2=1\n"
+               "DS41_PEERS=10.0.0.1:29610,10.0.0.2:29610,10.0.0.3:29610\nDS41_VERBS=a:3,b:3,c:5,d:5\n")
+        def probes(hub, slow_prev=False):
+            script = "cat >/dev/null\n"
+            for rank, active in enumerate(("ab", hub, "cd")):
+                ib = tuple(f"{dev}|1.2.3|board|1|{'ACTIVE' if dev in active else 'DOWN'}|"
+                           f"{100 if slow_prev and dev in 'cd' else 200} Gb/sec" for dev in "abcd")
+                script += f'if [ "$1" = node-{rank} ]; then cat <<EOF\n{make_probe_text(ib_lines=ib)}EOF\nfi\n'
+            return self._run_cluster_check_fw(script, config_text=cfg)
+
+        good = probes("abcd")
+        self.assertEqual(good.returncode, 0, good.stderr)
+        mismatch = probes("abcd", slow_prev=True)
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("RDMA link rate mismatch", mismatch.stderr)
+        for hub in ("ab", "cd"):
+            bad = probes(hub)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("no PORT_ACTIVE link", bad.stderr)
+
     def test_cluster_start_check_fw_single_node_uncabled_passes(self):
         body = f"""
 cat >/dev/null

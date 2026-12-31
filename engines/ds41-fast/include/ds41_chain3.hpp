@@ -7,6 +7,8 @@
 
 namespace ds41::comm {
 
+inline constexpr int kChain3Ranks = 3;
+
 // Logical peer order stays cyclic. Only the two edges incident on rank 1 have QPs.
 inline constexpr bool chain3_edge(int a, int b) noexcept {
     return (a == 1 && (b == 0 || b == 2)) || (b == 1 && (a == 0 || a == 2));

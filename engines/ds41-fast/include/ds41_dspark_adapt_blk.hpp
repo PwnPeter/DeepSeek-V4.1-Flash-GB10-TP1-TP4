@@ -42,10 +42,12 @@ static_assert(kWideMaxBatch * (kLongBlk + 1) <= ds41::kMaxVerifyRows);
 static_assert(kMaxBodyRows <= ds41::kDsparkRouterRows);
 
 // Score = expected accepted run length, counted up to kMidBlk tokens.
-inline constexpr float kStartScore = 1.5f;
-inline constexpr float kWeight     = 0.2f;
-inline constexpr float kMidScore   = 1.8f; // above: block 5
-inline constexpr float kLongScore  = 3.0f; // above: block 7
+inline constexpr float    kStartScore   = 1.5f;
+inline constexpr float    kWeight       = 0.2f;
+inline constexpr float    kWarmupWeight = 0.42f; // asymmetric cold-start positive ramp (2x faster C4/C8 code warmup, 0% change on prose)
+inline constexpr uint32_t kWarmupSteps  = 4u;
+inline constexpr float    kMidScore     = 1.8f; // above: block 5
+inline constexpr float    kLongScore    = 3.0f; // above: block 7
 
 inline float unit(float p) noexcept {
     return std::isfinite(p) ? std::max(0.0f, std::min(p, 1.0f)) : 0.0f;
@@ -76,11 +78,15 @@ inline float expected_run(const float* survival, int drafted, int verified, int 
 
 // Per-request state. Only this request's own verified steps enter it.
 struct RunScore {
-    float value = kStartScore;
+    float    value = kStartScore;
+    uint32_t steps = 0u;
 
     void observe(const float* survival, int drafted, int verified, int accepted) noexcept {
         if (!survival || drafted <= 0) return;
-        value += kWeight * (expected_run(survival, drafted, verified, accepted) - value);
+        const float run = expected_run(survival, drafted, verified, accepted);
+        const float w = (steps < kWarmupSteps && run > value) ? kWarmupWeight : kWeight;
+        value += w * (run - value);
+        ++steps;
     }
 };
 

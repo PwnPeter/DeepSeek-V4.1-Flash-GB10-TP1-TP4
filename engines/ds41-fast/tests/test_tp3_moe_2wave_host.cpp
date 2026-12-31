@@ -1,6 +1,6 @@
 // Host tests for DS41_TP3_MOE_2WAVE_AR (ds41_tp3_moe_2wave.hpp, GpuDirectRingProxy::run_mesh3_2wave).
 //
-// Three real proxies run over an in-process triangle. The producers here do what the W1/W3 and W2 kernels do:
+// Three real proxies run over an in-process triangle or chain. The producers here do what the W1/W3 and W2 kernels do:
 // submit first, write the payload wave by wave, ring once per wave. Every result is compared with
 // RN(RN(r0 + r1) + r2) computed from the inputs, never with another rank.
 
@@ -253,9 +253,9 @@ void test_canonical_sum() {
 
 // All rows of the window that matter for a rail or path choice, every order of the two waves on every rank, across
 // the wrap of the sequence. The one-hop and the two-round all-reduce of the same operands give the same bits.
-void test_all_rows_and_orders() {
+void test_all_rows_and_orders(bool chain2) {
     for (uint64_t start : {uint64_t{0}, kWrap}) {
-        Cluster3 c(true, kSlot, kSlot, kSlot, start);
+        Cluster3 c(true, kSlot, kSlot, kSlot, start, 65536, false, 3, false, chain2);
         uint64_t seed = 100;
         for (int M : {1, 17, 18, 22, 25, 26, 32, 33, 48, 63, 64}) {
             for (int turn = 0; turn < 3; ++turn, ++seed) {
@@ -297,13 +297,13 @@ void test_all_rows_and_orders() {
         }
         CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write outside a granted slot");
     }
-    std::printf("[PASS] test_all_rows_and_orders (17 to 64 rows, both starts)\n");
+    std::printf("[PASS] test_all_rows_and_orders (%s, 17 to 64 rows, both starts)\n", chain2 ? "chain" : "triangle");
 }
 
 // The point of the switch: wave 0 is complete at both peers while the sender still computes wave 1.
-void test_wave0_travels_while_wave1_computes() {
+void test_wave0_travels_while_wave1_computes(bool chain2) {
     const int M = 22;
-    Cluster3 c(true, kSlot, kSlot, kSlot);
+    Cluster3 c(true, kSlot, kSlot, kSlot, 0, 65536, false, 3, false, chain2);
     std::array<GpuDirectRingSlot*, 3> slot{};
     uint64_t seq = 0;
     for (int r = 0; r < 3; ++r) {
@@ -346,13 +346,13 @@ void test_wave0_travels_while_wave1_computes() {
     }
     for (int r = 0; r < 3; ++r) CHECK(ring_host_wait_slot(c.ctrl(r), seq) && wrong_values(*slot[size_t(r)], r, M, 1) == 0, "rank %d", r);
     CHECK(c.direct_fabric.payload_bytes == 6u * w2::total_bytes(size_t(M)), "volume");
-    std::printf("[PASS] test_wave0_travels_while_wave1_computes\n");
+    std::printf("[PASS] test_wave0_travels_while_wave1_computes (%s)\n", chain2 ? "chain" : "triangle");
 }
 
 // Wave 1 rung first stays on the sender until wave 0 is there. Its flag would release the peers' GPUs.
-void test_wave1_waits_for_wave0() {
+void test_wave1_waits_for_wave0(bool chain2) {
     const int M = 17;
-    Cluster3 c(true, kSlot, kSlot, kSlot);
+    Cluster3 c(true, kSlot, kSlot, kSlot, 0, 65536, false, 3, false, chain2);
     std::array<GpuDirectRingSlot*, 3> slot{};
     uint64_t seq = 0;
     for (int r = 0; r < 3; ++r) {
@@ -364,7 +364,7 @@ void test_wave1_waits_for_wave0() {
     nap(5000);
     CHECK(c.direct_fabric.payload_bytes == 0u, "wave 1 went ahead");
     for (int r = 0; r < 3; ++r) {
-        CHECK(c.direct_fabric.posts[size_t(r)] == 2, "rank %d posted more than its two grants", r);
+        CHECK(c.direct_fabric.posts[size_t(r)] == (chain2 && r != 1 ? 1 : 2), "rank %d sent more than grants", r);
         for (int k = 0; k < 2; ++k) CHECK(!reached(slot[size_t(r)]->peer_rx_flag[k][0].seq, seq), "rank %d got wave 1 alone", r);
     }
     for (int r = 0; r < 3; ++r) {
@@ -375,7 +375,7 @@ void test_wave1_waits_for_wave0() {
         CHECK(ring_host_wait_slot(c.ctrl(r), seq) && wrong_values(*slot[size_t(r)], r, M, 5) == 0, "rank %d", r);
         CHECK(c.proxy[r].stats().wormhole_ooo_waves == 1u, "counted more than once");
     }
-    std::printf("[PASS] test_wave1_waits_for_wave0\n");
+    std::printf("[PASS] test_wave1_waits_for_wave0 (%s)\n", chain2 ? "chain" : "triangle");
 }
 
 // Rank 2 enters late. The other two finish with each other, and nothing lands in the slot it still reads.
@@ -415,10 +415,10 @@ void test_late_rank_holds_up_nobody() {
 // Decode layers as the GPU runs them: QKV gather, attention all-reduce, two-wave MoE all-reduce. Each op is
 // submitted once the one before has been read, only the wait for op s + 1 releases op s, the queue pairs deliver
 // in random order, completions arrive late, and the sequence wraps.
-void test_layers_on_a_jittery_wire() {
+void test_layers_on_a_jittery_wire(bool chain2) {
     constexpr int kLayers = 40;
     for (int delay_us : {0, 400}) {
-        Cluster3 c(true, kSlot, kSlot, kSlot, kWrap - 30);
+        Cluster3 c(true, kSlot, kSlot, kSlot, kWrap - 30, 65536, false, 3, false, chain2);
         c.direct_fabric.cqe_delay_us = delay_us;
         c.direct_fabric.start_async(uint64_t(delay_us) + 3);
         on_ranks([&](int r) {
@@ -470,7 +470,7 @@ void test_layers_on_a_jittery_wire() {
         CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
         for (int r = 0; r < 3; ++r) CHECK(c.ctrl(r)->fault == 0u && c.proxy[r].wait_direct_sends_drained(2000u), "rank %d", r);
     }
-    std::printf("[PASS] test_layers_on_a_jittery_wire (2 x %d layers of three ops)\n", kLayers);
+    std::printf("[PASS] test_layers_on_a_jittery_wire (%s, 2 x %d layers of three ops)\n", chain2 ? "chain" : "triangle", kLayers);
 }
 
 // Descriptors that W1/W3 cannot have written. Nothing may reach the wire.
@@ -620,11 +620,13 @@ int main() {
     test_layout();
     test_w2_tiles_ring_each_wave_once();
     test_canonical_sum();
-    test_all_rows_and_orders();
-    test_wave0_travels_while_wave1_computes();
-    test_wave1_waits_for_wave0();
+    for (bool chain2 : {false, true}) {
+        test_all_rows_and_orders(chain2);
+        test_wave0_travels_while_wave1_computes(chain2);
+        test_wave1_waits_for_wave0(chain2);
+        test_layers_on_a_jittery_wire(chain2);
+    }
     test_late_rank_holds_up_nobody();
-    test_layers_on_a_jittery_wire();
     test_bad_descriptors();
     test_faults();
     test_leaves_an_unfinished_op();

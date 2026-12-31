@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -403,6 +404,11 @@ class LauncherTests(unittest.TestCase):
         for config, env in ((example, {}), ("", {"DS41_TP3_CHAIN2": "1"})):
             out = self.invoke(script=START3, config=config, **env)
             self.assertIn("TP3 open chain 0-1-2 (TCP control)", out)
+            self.assertIn("rank 1 (spark-02) is the two-cable hub", out)
+            self.assertIn("TCP 1->0:29711 2->0:29712 1->0:29611 2->1:29616", out)
+            self.assertEqual(out.count("DS41_ENABLE_TP3=1 "), 3)
+            self.assertEqual(out.count("DS41_TP3_VISION_ROCE=1 "), 3)
+            self.assertIn("Vision 0->1->2", out)
             self.assertNotIn("DS41_TP3_SWITCHED", out)
             for text in ("DS41_TP3_CHAIN2=1 ", "--verbs rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3 "):
                 self.assertEqual(out.count(text), 3)
@@ -412,6 +418,78 @@ class LauncherTests(unittest.TestCase):
         self.invoke(script=START3, DS41_TP3_CHAIN2="1", DS41_TP3_SWITCHED="1", reject="mutually exclusive")
         self.invoke(script=START3, DS41_TP3_CHAIN2="1", DS41_VERBS="a:3,b:3", reject="exactly four")
         self.invoke(script=START3, config="DS41_ENV=(DS41_TP3_CHAIN2=1)", reject="cannot override")
+        for setting in ("DS41_TP3_VISION_ROCE=0", "DS41_ENV=(DS41_TP3_VISION_ROCE=0 DS41_VISION_DP=1)"):
+            out = self.invoke(script=START3, DS41_TP3_CHAIN2="1", config=setting)
+            self.assertEqual(out.count("DS41_TP3_VISION_ROCE=0 "), 3)
+            self.assertIn("Vision TCP", out)
+            self.assertEqual("Vision DP scatter over TCP" in out, "DS41_VISION_DP=1" in setting)
+        self.assertIn("Vision TCP", self.invoke(script=START3, DS41_TP3_CHAIN2="1", config="DS41_ENV=(DS41_TP3_VISION_ROCE=off)"))
+        text_only = self.invoke("--no-vision", script=START3, DS41_TP3_CHAIN2="1")
+        self.assertEqual(text_only.count("DS41_TP3_VISION_ROCE=0 "), 3)
+        self.assertNotIn("Vision 0->1->2", text_only)
+        for config, reason in (
+            ("DS41_TP3_VISION_ROCE=2", "DS41_TP3_VISION_ROCE must be 0 or 1"),
+            ("DS41_VERBS=a:3,b:3,a:3,d:3", "listed twice"),
+            ("DS41_VERBS=a:3,b:5,c:3,d:3", "same GID"),
+            ("DS41_VERBS=a:3,b:3,c:256,d:256", "GID index"),
+            ("DS41_PEERS=10.1.1.1:99,10.1.1.2:99,10.1.1.1:100", "distinct IPv4"),
+            ("DS41_ENV=(DS41_VISION_TP=1)", "needs four ranks"),
+        ):
+            self.invoke(script=START3, DS41_TP3_CHAIN2="1", config=config, reject=reason)
+
+    def test_chain_preflight(self):
+        # Exercise the actual remote probe with loopback TCP and fake sysfs, including a broken hub.
+        fake = FAKE_SSH.replace('case "$script" in', r"""
+case "$script" in
+  *'/sys/class/infiniband'*)
+    script=${script//\/sys\/class\/infiniband/$host}
+    bash -s -- "$4" "$LOOPBACK" "${6//\\/}" <<<"$script" ;;
+""")
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            (path / "fake").write_text(fake)
+            for rank, devices in enumerate(("ab", "abcd", "cd")):
+                for dev in devices:
+                    port = path / f"node{rank}" / dev / "ports/1"
+                    port.mkdir(parents=True)
+                    (port / "state").write_text("4: ACTIVE\n")
+            base = None
+            for _ in range(32):
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    cand = probe.getsockname()[1] - 102
+                if cand < 1024:
+                    continue
+                socks = []
+                try:
+                    for off in (2, 7, 101, 102):
+                        s = socket.socket()
+                        s.bind(("127.0.0.1", cand + off))
+                        socks.append(s)
+                    base = cand
+                    break
+                except OSError:
+                    pass
+                finally:
+                    for s in socks:
+                        s.close()
+            self.assertIsNotNone(base, "could not find 4 free loopback ports for chain preflight test")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(DS41_TP3_CHAIN2="1", DS41_SSH="bash fake", DS41_HOSTS="node0 node1 node2", DS41_VERBS="a:3,b:3,c:5,d:5",
+                       DS41_PEERS=",".join(f"10.0.0.{r+1}:{base}" for r in range(3)),
+                       LOOPBACK=",".join([f"127.0.0.1:{base}"] * 3))
+            def run():
+                return subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=20)
+            good = run()
+            self.assertIn("chain pre-flight OK", good.stdout, good.stderr)
+            self.assertIn("launching 3 ranks", good.stdout)
+            (path / "node1/d/ports/1/state").write_text("1: DOWN\n")
+            bad = run()
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("rank 1 (node1)", bad.stderr)
+            self.assertIn("d is not ACTIVE", bad.stderr)
+            self.assertIn("DS41_PEERS TCP", bad.stderr)
+            self.assertNotIn("launching 3 ranks", bad.stdout)
 
     def test_three_nodes_behind_a_switch(self):
         # The example documents the mode: uncommenting its two lines must be enough.

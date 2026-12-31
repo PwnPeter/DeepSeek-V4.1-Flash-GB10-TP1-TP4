@@ -1097,21 +1097,21 @@ __device__ __forceinline__ void head_dot8(float (&acc)[M_FIXED], const uint4* x_
     for (int m = 0; m < M_FIXED; ++m) {
         if (EXACT_M || m < M) {
             const uint4 xv = __ldg(x_u4 + static_cast<size_t>(m) * n8 + col8);
-            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
-            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
-            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
             const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
-            const float d = fmaf(wf0, f0.x, fmaf(wf1, f0.y,
-                            fmaf(wf2, f1.x, fmaf(wf3, f1.y,
-                            fmaf(wf4, f2.x, fmaf(wf5, f2.y,
-                            fmaf(wf6, f3.x, wf7 * f3.y)))))));
+            float d = fmaf(wf6, f3.x, wf7 * f3.y);
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+            d = fmaf(wf4, f2.x, fmaf(wf5, f2.y, d));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+            d = fmaf(wf2, f1.x, fmaf(wf3, f1.y, d));
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+            d = fmaf(wf0, f0.x, fmaf(wf1, f0.y, d));
             acc[m] += d;
         }
     }
 }
 
-template <int M_FIXED, bool EXACT_M, int BITS = 0, bool REFINE = false>
-__global__ __launch_bounds__(128, (BITS == 0 ? 8 : 6))
+template <int M_FIXED, bool EXACT_M, int BITS = 0, bool REFINE = false, bool HAS_RES16 = false>
+__global__ __launch_bounds__(128, ((BITS == 0 && M_FIXED <= 5) ? 8 : 6))
 void dspark_int8_head_gemv_kernel(
     const __nv_bfloat16* __restrict__ X,
     const int8_t* __restrict__ W_int8,
@@ -1153,7 +1153,7 @@ void dspark_int8_head_gemv_kernel(
     };
 
     if constexpr (BITS == 5) {
-        #pragma unroll 2
+        #pragma unroll 1
         for (int tile = 0; tile < 10; ++tile) {
             const auto w = p37d::decode_draft5_lane(packed.draft5[n*10 + tile],lane);
             const int col8 = (tile*32 + lane)*2;
@@ -1164,7 +1164,7 @@ void dspark_int8_head_gemv_kernel(
         // Fetch all ten mask/offset pairs together before the dependent
         // correction loads. Each pair lives in one lane for the entire row.
         const auto meta = packed.tiles[n*10 + (lane < 10 ? lane : 0)];
-        #pragma unroll 2
+        #pragma unroll 1
         for (int tile = 0; tile < 10; ++tile) {
             const ds41::p37d::Tile t{__shfl_sync(0xffffffffu, meta.mask, tile),
                                      __shfl_sync(0xffffffffu, meta.offset, tile)};
@@ -1174,20 +1174,27 @@ void dspark_int8_head_gemv_kernel(
             dot8(w.z, w.w, col8+1);
         }
     } else if constexpr (BITS == 8) {
-        // Two independent 512 B bursts in flight, no tail or adapter predicates.
-        uint4 w0 = ld_u4_evict(w_u4 + lane, ef);
-        uint4 w1 = ld_u4_evict(w_u4 + lane + 32, ef);
-        #pragma unroll 1
-        for (int i = lane; i < 320; i += 64) {
-            const uint4 a = w0, b = w1;
-            if (i < 256) {
-                w0 = ld_u4_evict(w_u4 + i + 64, ef);
-                w1 = ld_u4_evict(w_u4 + i + 96, ef);
+        if constexpr (M_FIXED == 8) {
+            #pragma unroll 1
+            for (int i = lane; i < 320; i += 32) {
+                const uint4 w = ld_u4_evict(w_u4 + i, ef);
+                dot8(w.x, w.y, 2*i);
+                dot8(w.z, w.w, 2*i+1);
             }
-            dot8(a.x, a.y, 2*i);
-            dot8(a.z, a.w, 2*i+1);
-            dot8(b.x, b.y, 2*i+64);
-            dot8(b.z, b.w, 2*i+65);
+        } else {
+            // Two independent 512 B bursts in flight, staggered so only one extra
+            // burst is live alongside dot8 (keeps M<=7 inside 80 regs, 0 spills).
+            uint4 w0 = ld_u4_evict(w_u4 + lane, ef);
+            uint4 w1 = ld_u4_evict(w_u4 + lane + 32, ef);
+            #pragma unroll 1
+            for (int i = lane; i < 320; i += 64) {
+                dot8(w0.x, w0.y, 2*i);
+                dot8(w0.z, w0.w, 2*i+1);
+                if (i < 256) w0 = ld_u4_evict(w_u4 + i + 64, ef);
+                dot8(w1.x, w1.y, 2*i+64);
+                dot8(w1.z, w1.w, 2*i+65);
+                if (i < 256) w1 = ld_u4_evict(w_u4 + i + 96, ef);
+            }
         }
     } else if (lane < n16) {
         uint4 wq = ld_u4_evict(w_u4 + lane, ef);
@@ -1217,29 +1224,15 @@ void dspark_int8_head_gemv_kernel(
 
     if (lane == 0) {
         const float sc = __ldg(row_scale + n);
-        const bool has_r16 = BITS == 0 && (res16_u != nullptr && res16_h != nullptr && res16_lam != nullptr);
-        uint4 r16_u0 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 r16_u1 = make_uint4(0u, 0u, 0u, 0u);
-        bool r16_loaded = false;
         #pragma unroll
         for (int m = 0; m < M_FIXED; ++m) {
             if (EXACT_M || m < M) {
-                float val = acc[m] * sc;
-                if (has_r16) {
-                    const float rlam = __ldg(res16_lam + m);
-                    if (rlam != 0.0f) {
-                        if (!r16_loaded) {
-                            ds41::res16::res16_load_u4_pair(res16_u, n, r16_u0, r16_u1);
-                            r16_loaded = true;
-                        }
-                        float h_loc[ds41::res16::kRank];
-                        const float* hp = res16_h + static_cast<size_t>(m) * ds41::res16::kRank;
-                        #pragma unroll
-                        for (int r = 0; r < ds41::res16::kRank; ++r) h_loc[r] = __ldg(hp + r);
-                        val = ds41::res16::res16_apply_u4_f32(val, r16_u0, r16_u1, h_loc, rlam);
-                    }
+                float val[1] = {acc[m] * sc};
+                if constexpr (HAS_RES16) {
+                    ds41::res16::res16_apply_rows_f32<1>(val, res16_u, {n},
+                        res16_h + static_cast<size_t>(m) * ds41::res16::kRank, __ldg(res16_lam + m));
                 }
-                Y[static_cast<size_t>(m) * N + n] = val;
+                Y[static_cast<size_t>(m) * N + n] = val[0];
             }
         }
     }
@@ -1249,7 +1242,7 @@ void dspark_int8_head_gemv_kernel(
 // 2. Hybrid `N_TILE=64/32` Full-Cache-Line (`K_OUTER=128`, 128B/row)
 //    Blackwell TC `W_int8 -> BF16` Proposal Head (100% 0-ULP Bit-Exact!)
 // ============================================================================
-template <int M_TILE, int N_TILE, int M_WARPS, int N_WARPS, int STAGES = 2>
+template <int M_TILE, int N_TILE, int M_WARPS, int N_WARPS, int STAGES = 2, bool HAS_RES16 = false>
 __global__ __launch_bounds__(M_WARPS * N_WARPS * 32, (M_WARPS * N_WARPS * 32 <= 320 ? 3 : 2))
 void dspark_int8_head_mma_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -1442,64 +1435,29 @@ void dspark_int8_head_mma_kernel(
     }
 
     if (m_cta + wm >= M) return;
-    const bool has_r16 = (res16_u != nullptr && res16_h != nullptr && res16_lam != nullptr);
     #pragma unroll
     for (int ni = 0; ni < WN_SUB; ++ni) {
         const int c0 = n_cta + wn + ni * 8 + t * 2;
-        const float sc0 = (c0 < N) ? __ldg(row_scale + c0) : 0.0f;
-        const float sc1 = (c0 + 1 < N) ? __ldg(row_scale + c0 + 1) : 0.0f;
-        uint4 u0_c0 = make_uint4(0u, 0u, 0u, 0u), u1_c0 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 u0_c1 = make_uint4(0u, 0u, 0u, 0u), u1_c1 = make_uint4(0u, 0u, 0u, 0u);
-        bool u_c0_ld = false, u_c1_ld = false;
+        if (c0 >= N) break;
+        const int c1 = min(c0 + 1, N - 1);
+        const float sc0 = __ldg(row_scale + c0), sc1 = __ldg(row_scale + c1);
         #pragma unroll
-        for (int mi = 0; mi < WM_SUB; ++mi) {
-            const int gr0 = m_cta + wm + mi * 16 + g;
-            const int gr1 = gr0 + 8;
-            if (gr0 < M) {
-                float v0 = d0[mi][ni] * sc0;
-                float v1 = d1[mi][ni] * sc1;
-                if (has_r16) {
-                    const float lam0 = __ldg(res16_lam + gr0);
-                    if (lam0 != 0.0f) {
-                        float h0[ds41::res16::kRank];
-                        const float* hp = res16_h + static_cast<size_t>(gr0) * ds41::res16::kRank;
-                        #pragma unroll
-                        for (int r = 0; r < ds41::res16::kRank; ++r) h0[r] = __ldg(hp + r);
-                        if (c0 < N) {
-                            if (!u_c0_ld) { ds41::res16::res16_load_u4_pair(res16_u, c0, u0_c0, u1_c0); u_c0_ld = true; }
-                            v0 = ds41::res16::res16_apply_u4_f32(v0, u0_c0, u1_c0, h0, lam0);
-                        }
-                        if (c0 + 1 < N) {
-                            if (!u_c1_ld) { ds41::res16::res16_load_u4_pair(res16_u, c0 + 1, u0_c1, u1_c1); u_c1_ld = true; }
-                            v1 = ds41::res16::res16_apply_u4_f32(v1, u0_c1, u1_c1, h0, lam0);
-                        }
-                    }
-                }
-                if (c0 < N)     Y[static_cast<size_t>(gr0) * N + c0]     = v0;
-                if (c0 + 1 < N) Y[static_cast<size_t>(gr0) * N + c0 + 1] = v1;
+        for (int half = 0; half < 2 * WM_SUB; ++half) {
+            const int mi = half >> 1, gr = m_cta + wm + half * 8 + g;
+            if (gr >= M) break;
+            float v0[1] = {((half & 1) ? d2[mi][ni] : d0[mi][ni]) * sc0};
+            if constexpr (HAS_RES16) {
+                ds41::res16::res16_apply_rows_f32<1>(v0, res16_u, {c0},
+                    res16_h + static_cast<size_t>(gr) * ds41::res16::kRank, __ldg(res16_lam + gr));
             }
-            if (gr1 < M) {
-                float v2 = d2[mi][ni] * sc0;
-                float v3 = d3[mi][ni] * sc1;
-                if (has_r16) {
-                    const float lam1 = __ldg(res16_lam + gr1);
-                    if (lam1 != 0.0f) {
-                        float h1[ds41::res16::kRank];
-                        const float* hp = res16_h + static_cast<size_t>(gr1) * ds41::res16::kRank;
-                        #pragma unroll
-                        for (int r = 0; r < ds41::res16::kRank; ++r) h1[r] = __ldg(hp + r);
-                        if (c0 < N) {
-                            if (!u_c0_ld) { ds41::res16::res16_load_u4_pair(res16_u, c0, u0_c0, u1_c0); u_c0_ld = true; }
-                            v2 = ds41::res16::res16_apply_u4_f32(v2, u0_c0, u1_c0, h1, lam1);
-                        }
-                        if (c0 + 1 < N) {
-                            if (!u_c1_ld) { ds41::res16::res16_load_u4_pair(res16_u, c0 + 1, u0_c1, u1_c1); u_c1_ld = true; }
-                            v3 = ds41::res16::res16_apply_u4_f32(v3, u0_c1, u1_c1, h1, lam1);
-                        }
-                    }
+            Y[static_cast<size_t>(gr) * N + c0] = v0[0];
+            if (c0 + 1 < N) {
+                float v1[1] = {((half & 1) ? d3[mi][ni] : d1[mi][ni]) * sc1};
+                if constexpr (HAS_RES16) {
+                    ds41::res16::res16_apply_rows_f32<1>(v1, res16_u, {c1},
+                        res16_h + static_cast<size_t>(gr) * ds41::res16::kRank, __ldg(res16_lam + gr));
                 }
-                if (c0 < N)     Y[static_cast<size_t>(gr1) * N + c0]     = v2;
-                if (c0 + 1 < N) Y[static_cast<size_t>(gr1) * N + c0 + 1] = v3;
+                Y[static_cast<size_t>(gr) * N + c0 + 1] = v1[0];
             }
         }
     }
@@ -1736,6 +1694,71 @@ inline bool launch_head_5120(const __nv_bfloat16* x, const int8_t* w, const floa
     return launch_head_5120_impl<7>(x,w,scale,y,m,n,stream,proposal);
 }
 
+// The adapter needs all three pointers. Without it the kernels hold none of its registers.
+template <bool HAS_RES16>
+inline void launch_dspark_int8_head_impl(
+    const __nv_bfloat16* d_x, const int8_t* d_w_int8, const float* d_row_scale, float* d_y,
+    int M, int N, int K, cudaStream_t stream,
+    const __nv_bfloat16* d_res16_u, const float* d_res16_h, const float* d_res16_lam
+) {
+    if (M <= 8) {
+        const dim3 grid((N + 3) / 4, 1);
+        const dim3 block(32, 4);
+        if (M == 5) {
+            dspark_int8_head_gemv_kernel<5, true, 0, false, HAS_RES16><<<grid, block, 0, stream>>>(
+                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+        } else if (M == 6) {
+            dspark_int8_head_gemv_kernel<6, true, 0, false, HAS_RES16><<<grid, block, 0, stream>>>(
+                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+        } else if (M == 7) {
+            dspark_int8_head_gemv_kernel<7, true, 0, false, HAS_RES16><<<grid, block, 0, stream>>>(
+                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+        } else if (M == 1) {
+            dspark_int8_head_gemv_kernel<1, true, 0, false, HAS_RES16><<<grid, block, 0, stream>>>(
+                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+        } else if (M <= 4) {
+            dspark_int8_head_gemv_kernel<4, false, 0, false, HAS_RES16><<<grid, block, 0, stream>>>(
+                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+        } else {
+            dspark_int8_head_gemv_kernel<8, false, 0, false, HAS_RES16><<<grid, block, 0, stream>>>(
+                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+        }
+        return;
+    }
+
+    // Best-of-breed hybrid dispatch across M = 9..160+ (all 0-ULP bit-exact!):
+    //   M <= 64:   N_TILE=64, STAGES=2 (halves X L2 reads, 217-223 GB/s!)
+    //   M = 65..80: N_TILE=32, STAGES=2 (3 CTAs/SM, 1,010 CTAs -> zero wave-tail, 217 GB/s!)
+    //   M > 80:    N_TILE=64, STAGES=1 (zero register spills, 204 GB/s!)
+    const int gx32 = (N + 31) / 32;
+    const int gx64 = (N + 63) / 64;
+    if (M <= 16) {
+        dspark_int8_head_mma_kernel<16, 64, 1, 8, 2, HAS_RES16><<<dim3(gx64, 1), 256, 0, stream>>>(
+            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+    } else if (M <= 32) {
+        dspark_int8_head_mma_kernel<32, 64, 2, 4, 2, HAS_RES16><<<dim3(gx64, 1), 256, 0, stream>>>(
+            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+    } else if (M <= 48) {
+        dspark_int8_head_mma_kernel<48, 64, 3, 4, 2, HAS_RES16><<<dim3(gx64, 1), 384, 0, stream>>>(
+            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+    } else if (M <= 64) {
+        dspark_int8_head_mma_kernel<64, 64, 4, 2, 2, HAS_RES16><<<dim3(gx64, 1), 256, 0, stream>>>(
+            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+    } else if (M <= 80) {
+        dspark_int8_head_mma_kernel<80, 32, 5, 2, 2, HAS_RES16><<<dim3(gx32, 1), 320, 0, stream>>>(
+            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+    } else if (M <= 96) {
+        dspark_int8_head_mma_kernel<96, 64, 6, 2, 1, HAS_RES16><<<dim3(gx64, 1), 384, 0, stream>>>(
+            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+    } else if (M <= 112) {
+        dspark_int8_head_mma_kernel<112, 64, 7, 2, 1, HAS_RES16><<<dim3(gx64, 1), 448, 0, stream>>>(
+            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+    } else {
+        dspark_int8_head_mma_kernel<128, 64, 4, 2, 1, HAS_RES16><<<dim3(gx64, (M + 127) / 128), 256, 0, stream>>>(
+            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
+    }
+}
+
 inline bool launch_dspark_int8_head(
     const __nv_bfloat16* d_x,
     const int8_t* d_w_int8,
@@ -1754,66 +1777,14 @@ inline bool launch_dspark_int8_head(
         return false;
     }
 
-    if (M <= 8) {
 #if defined(DS41_P37D_RAW_HEAD) && DS41_P37D_RAW_HEAD
-        if (K == 5120 && !d_res16_u && !d_res16_h && !d_res16_lam)
-            return launch_head_5120<8>(d_x, d_w_int8, d_row_scale, d_y, M, N, stream);
+    if (M <= 8 && K == 5120 && !d_res16_u && !d_res16_h && !d_res16_lam)
+        return launch_head_5120<8>(d_x, d_w_int8, d_row_scale, d_y, M, N, stream);
 #endif
-        const dim3 grid((N + 3) / 4, 1);
-        const dim3 block(32, 4);
-        if (M == 5) {
-            dspark_int8_head_gemv_kernel<5, true><<<grid, block, 0, stream>>>(
-                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-        } else if (M == 6) {
-            dspark_int8_head_gemv_kernel<6, true><<<grid, block, 0, stream>>>(
-                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-        } else if (M == 7) {
-            dspark_int8_head_gemv_kernel<7, true><<<grid, block, 0, stream>>>(
-                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-        } else if (M == 1) {
-            dspark_int8_head_gemv_kernel<1, true><<<grid, block, 0, stream>>>(
-                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-        } else if (M <= 4) {
-            dspark_int8_head_gemv_kernel<4, false><<<grid, block, 0, stream>>>(
-                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-        } else {
-            dspark_int8_head_gemv_kernel<8, false><<<grid, block, 0, stream>>>(
-                d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-        }
-        return true;
-    }
-
-    // Best-of-breed hybrid dispatch across M = 9..160+ (all 0-ULP bit-exact!):
-    //   M <= 64:   N_TILE=64, STAGES=2 (halves X L2 reads, 217-223 GB/s!)
-    //   M = 65..80: N_TILE=32, STAGES=2 (3 CTAs/SM, 1,010 CTAs -> zero wave-tail, 217 GB/s!)
-    //   M > 80:    N_TILE=64, STAGES=1 (zero register spills, 204 GB/s!)
-    const int gx32 = (N + 31) / 32;
-    const int gx64 = (N + 63) / 64;
-    if (M <= 16) {
-        dspark_int8_head_mma_kernel<16, 64, 1, 8, 2><<<dim3(gx64, 1), 256, 0, stream>>>(
-            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-    } else if (M <= 32) {
-        dspark_int8_head_mma_kernel<32, 64, 2, 4, 2><<<dim3(gx64, 1), 256, 0, stream>>>(
-            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-    } else if (M <= 48) {
-        dspark_int8_head_mma_kernel<48, 64, 3, 4, 2><<<dim3(gx64, 1), 384, 0, stream>>>(
-            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-    } else if (M <= 64) {
-        dspark_int8_head_mma_kernel<64, 64, 4, 2, 2><<<dim3(gx64, 1), 256, 0, stream>>>(
-            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-    } else if (M <= 80) {
-        dspark_int8_head_mma_kernel<80, 32, 5, 2, 2><<<dim3(gx32, 1), 320, 0, stream>>>(
-            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-    } else if (M <= 96) {
-        dspark_int8_head_mma_kernel<96, 64, 6, 2, 1><<<dim3(gx64, 1), 384, 0, stream>>>(
-            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-    } else if (M <= 112) {
-        dspark_int8_head_mma_kernel<112, 64, 7, 2, 1><<<dim3(gx64, 1), 448, 0, stream>>>(
-            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-    } else {
-        dspark_int8_head_mma_kernel<128, 64, 4, 2, 1><<<dim3(gx64, (M + 127) / 128), 256, 0, stream>>>(
-            d_x, d_w_int8, d_row_scale, d_y, M, N, K, d_res16_u, d_res16_h, d_res16_lam);
-    }
+    if (d_res16_u && d_res16_h && d_res16_lam)
+        launch_dspark_int8_head_impl<true>(d_x, d_w_int8, d_row_scale, d_y, M, N, K, stream, d_res16_u, d_res16_h, d_res16_lam);
+    else
+        launch_dspark_int8_head_impl<false>(d_x, d_w_int8, d_row_scale, d_y, M, N, K, stream, nullptr, nullptr, nullptr);
     return true;
 }
 

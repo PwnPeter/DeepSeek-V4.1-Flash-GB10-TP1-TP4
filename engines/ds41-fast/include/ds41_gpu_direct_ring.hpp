@@ -630,9 +630,8 @@ enum class RingDispatchMode : uint32_t {
     RING_RS_F32_AG_BF16 = 2u, // GPU-polled 2-round 1.125*S FP32-RS + BF16-AG (M = 9..96, exact 0-ULP)
 };
 
-// The ring runs four ranks behind a switch, three ranks on direct cables, or two ranks on a 1-peer link.
-DS41_RING_HD inline constexpr bool ring_world_supported(int world) noexcept {
-    return world == 2 || ds41::tp::ring_world(world);
+DS41_RING_HD inline constexpr bool ring_world_supported(int world, bool chain2 = false) noexcept {
+    return chain2 ? world == kChain3Ranks : ds41::tp::ring_world(world);
 }
 
 // Revision of the two-rank wire rules (1-peer direct-MR, 64-element halves, receive credit). Enters the
@@ -1506,14 +1505,15 @@ static_assert(std::is_standard_layout<GpuDirectRingControl>::value,
               "GpuDirectRingControl must be standard-layout for CUDA device sharing");
 
 // Total contiguous ring slab size in bytes matching GpuDirectRingAllocator::allocate_ring_slab.
-// At W == 2 only 1 peer rx_buf[0] is allocated per slot (~153 MiB vs ~189 MiB at W == 3, ~225 MiB at W == 4).
+// The open chain reserves two extra RX buffers per slot on every rank for matching MR offsets.
 DS41_RING_HD inline constexpr size_t ring_slab_bytes(
     int world,
     size_t slot_tx_bytes  = kRingSlotTxBytes,
     size_t slot_rx_bytes  = kRingSlotRxBytes,
-    size_t slot_aux_bytes = kRingSlotAuxBytes
+    size_t slot_aux_bytes = kRingSlotAuxBytes,
+    bool tp3_chain2 = false
 ) noexcept {
-    if (!ring_world_supported(world)) return 0u;
+    if (!ring_world_supported(world, tp3_chain2)) return 0u;
     const auto align_page = [](size_t v) constexpr noexcept -> size_t {
         return (v + (kGpuDirectRingPageAlign - 1u)) & ~(kGpuDirectRingPageAlign - 1u);
     };
@@ -1521,8 +1521,8 @@ DS41_RING_HD inline constexpr size_t ring_slab_bytes(
     const size_t tx_stride  = align_page(slot_tx_bytes);
     const size_t rx_stride  = align_page(slot_rx_bytes);
     const size_t aux_stride = (slot_aux_bytes > 0u) ? align_page(slot_aux_bytes) : 0u;
-    const size_t num_peers  = static_cast<size_t>(world - 1);
-    return ctrl_bytes + static_cast<size_t>(kGpuDirectRingSlots) * (tx_stride + num_peers * rx_stride + aux_stride);
+    const size_t rx_count   = static_cast<size_t>(world - 1) + (tp3_chain2 ? 2u : 0u);
+    return ctrl_bytes + static_cast<size_t>(kGpuDirectRingSlots) * (tx_stride + rx_count * rx_stride + aux_stride);
 }
 
 // GPU-HBM (cudaMalloc) mirror of hot ring control metadata & slot pointers.
@@ -1799,8 +1799,8 @@ public:
 
     // `links[k]` leads to ring_peer_rank(rank, k, world), k = 0 .. world - 2.
     bool init(int rank, int world, LinkT* const* links, bool shared_port = false, bool chain2 = false) noexcept {
-        if (!links || (chain2 && (world != 3 || shared_port))) return false;
-        if (!ring_world_supported(world) || rank < 0 || rank >= world) return false;
+        if (!links || (chain2 && shared_port)) return false;
+        if (!ring_world_supported(world, chain2) || rank < 0 || rank >= world) return false;
         size_t cap = std::numeric_limits<size_t>::max();
         for (int k = 0; k < world - 1; ++k) {
             if (chain2 && !chain3_edge(rank, ring_peer_rank(rank, k, world))) {

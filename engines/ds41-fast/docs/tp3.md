@@ -1,13 +1,13 @@
-# Three Sparks (TP=3 Switchless Ring)
+# Three Sparks (TP=3)
 
-**Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
+**The three-cable ring qualified in v0.16.0 (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The launcher sets `DS41_ENABLE_TP3=1` on every rank.
 
 **v0.20.0 (2026-12-27):** one answer at 86.8&nbsp;tok/s on average, eight together at 178.0&nbsp;tok/s, and the first token of a new prompt of 128K tokens after 8.86&nbsp;s ([results](#speedbench-and-sparkdash-v0200)). A start takes about 36&nbsp;s. SparkIndex, SparkModelBench and RealMark are from v0.16.0.
 
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
 | [Switchless ring](#cables): three cables, no switch | Qualified (`v0.16.0`) | **SparkIndex 2.3 = 85.2** ([below](#benchmarks)) |
-| [Open chain](#open-chain) with two cables | Experimental (`DS41_TP3_CHAIN2=1`) | Host tests only |
+| [Open chain](#open-chain) with two cables | Experimental (`DS41_TP3_CHAIN2=1`) | Live collective microbenchmark and host tests. Full serving still needs hardware qualification |
 | [Behind a switch](#behind-a-switch): one port per Spark | Experimental (`DS41_TP3_SWITCHED=1`) | Not benchmarked |
 
 This page has only what is specific to three Sparks. The steps that all topologies share are in [Running ds41-fast](running.md).
@@ -20,7 +20,7 @@ This page has only what is specific to three Sparks. The steps that all topologi
 - **Memory:** each Spark holds a third of the model instead of a quarter, about 22&nbsp;GiB more. The KV pool and the Engram cache are therefore smaller, and less of the pool can be in memory at once.
 - **Pack:** the shards are uneven (24, 24 and 16 attention heads), so a four-rank pack does not work. The engine checks this when it loads.
 - **Output:** not expected to match a four-Spark run bit for bit, because the partial sums are split differently.
-- **Off:** a few fast paths that need four ranks, among them the two- and four-wave sends and tensor-parallel vision. Each rank logs the full list at startup (`world_size=3 (TP3) keeps these off`).
+- The TP4 wormhole transfers and tensor-parallel Vision require four ranks. Each rank logs the full list of disabled features at startup (`world_size=3 (TP3) keeps these off`). TP3 has its own optional two-wave MoE all-reduce on the triangle and the open chain.
 - **Opt-in and not tested here:** layer 20 checkpoints (`DS41_L20_CKPT=1`).
 
 ## Cables
@@ -107,7 +107,30 @@ Pictures and log probabilities of a prompt normally use the cables, too ([except
 
 With two cables, use the first two rows of the [cable table](#cables). Put the Spark with both cables at rank 1 in `DS41_HOSTS` and `DS41_PEERS`. Rank 1 forwards data between ranks 0 and 2, which have no direct RoCE link.
 
-Uncomment `DS41_TP3_CHAIN2=1` in the [three-node example](../scripts/cluster3.conf.example). Keep all four `DS41_VERBS` entries on every rank and leave `DS41_TP3_SWITCHED` off. Use management addresses that allow TCP between all three hosts. Rank 0 still needs a control connection to rank 2. All ranks must agree on the topology at startup.
+Use the [same native pack](#pack-copy-and-launch) as the triangle, including the TP3 Engram shards and replicated Vision weights. Leave `--shard-vision` and `DS41_VISION_TP` off. The speculative decoder and long-context KV settings in the [example](../scripts/cluster3.conf.example) apply to both topologies.
+
+1. Copy the example to `cluster.conf`, set the hosts and routed IPv4 addresses in rank order, and uncomment `DS41_TP3_CHAIN2=1`. Leave `DS41_TP3_SWITCHED` off. A manual engine launch with the chain switch also opts into TP3 when `DS41_ENABLE_TP3` is unset. An explicit `0` refuses startup.
+2. Keep four distinct `DS41_VERBS` entries on every rank, with one GID index per pair. Rank 0 uses the first pair, rank 1 uses both, and rank 2 uses the last pair. With default buffers, the two relay buffers per slot add 72 MiB per rank.
+3. Use the same build on all ranks. The sparse Engram exchange now carries each destination's receive limit. The startup handshake refuses older chain peers before RDMA setup.
+
+Run these commands from the launcher host.
+
+```bash
+scripts/cluster_start.sh --config cluster.conf --dry-run
+scripts/cluster_start.sh --config cluster.conf --check-fw
+scripts/cluster_start.sh --config cluster.conf
+```
+
+The dry run prints the hub and TCP routes without contacting the hosts. The firmware check compares the two ends of each cabled rail. A real start checks the active rails (2, 4, 2) and probes the following TCP listeners before launching. All ports use rank 0's `DS41_PEERS` port as the base.
+
+| TCP client → server | Port with base 29610 | Purpose |
+| :--- | :--- | :--- |
+| 1 → 0, 2 → 0 | 29711, 29712 | Worker control, including KV, prefix, grammar masks and Vision metadata |
+| 1 → 0, 2 → 1 | 29611, 29616 | RoCE connection setup |
+
+Use routed addresses even for ranks 0 and 2. The control sockets stay on TCP. With `DS41_TP3_VISION_ROCE=1` (default), rank 1 forwards the exact BF16 feature bytes from 0 to 2. A disabled or unavailable Direct-MR broadcast at startup selects TCP for all ranks. A transport fault during a broadcast stops the session. Optional `DS41_VISION_DP=1` uses TCP for image distribution and reports.
+
+On rank 0, check `curl -fsS http://127.0.0.1:8199/health_generate` and `curl -fsS http://127.0.0.1:8199/metrics | grep ds41_tp3_chain2_info`. The `vision_bcast` label reports the negotiated broadcast (`roce`, `tcp` or `off`). The live two-cable collective measured 11.3 µs at M=1 and 24.9 µs at M=6, with the same FP32 `(r0 + r1) + r2` bits. The serving benchmarks below are for the three-cable ring.
 
 ### Behind a switch
 

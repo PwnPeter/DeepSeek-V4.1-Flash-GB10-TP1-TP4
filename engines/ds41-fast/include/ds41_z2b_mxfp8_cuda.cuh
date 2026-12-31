@@ -1938,6 +1938,7 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
         float acc[M_TILE];
         #pragma unroll
         for (int mi = 0; mi < M_TILE; ++mi) acc[mi] = 0.0f;
+        #pragma unroll 1
         for (int step = 0; step < 5; ++step) {
             const int cur = step & 1, nxt = cur ^ 1;
             if (step + 1 < 5) {
@@ -1949,7 +1950,7 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
             }
             __syncthreads();
             if (warp == 0u) {
-                #pragma unroll
+                #pragma unroll 1
                 for (int sub = 0; sub < 4; ++sub) {
                     const uint4 wv = smW[cur][sub * 32 + lane];
                     const int i = step * STEP_U4 + sub * 32 + static_cast<int>(lane);
@@ -1961,14 +1962,24 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
                     for (int mi = 0; mi < M_TILE; ++mi) {
                         if (mi < static_cast<int>(M)) {
                             const uint4 xv = __ldg(x_u4 + static_cast<size_t>(mi) * n8 + i);
-                            const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
-                            const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
-                            const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
-                            const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
-                            acc[mi] = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, acc[mi]));
-                            acc[mi] = fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, acc[mi]));
-                            acc[mi] = fmaf(x2.x, w2.x, fmaf(x2.y, w2.y, acc[mi]));
-                            acc[mi] = fmaf(x3.x, w3.x, fmaf(x3.y, w3.y, acc[mi]));
+                            float a = acc[mi];
+                            {
+                                const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                                a = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, a));
+                            }
+                            {
+                                const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                                a = fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, a));
+                            }
+                            {
+                                const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                                a = fmaf(x2.x, w2.x, fmaf(x2.y, w2.y, a));
+                            }
+                            {
+                                const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                                a = fmaf(x3.x, w3.x, fmaf(x3.y, w3.y, a));
+                            }
+                            acc[mi] = a;
                         }
                     }
                 }
@@ -1993,24 +2004,38 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
     __shared__ alignas(16) uint4    smA[2][M_TILE][8];
     __shared__             uint8_t  smSFA[2][M_TILE][4];
     __shared__ alignas(16) uint32_t sm_esc[4][ESC_CAP + 8u];
+    __shared__             uint32_t sm_ge[4][3];
+    __shared__             uint32_t sm_goff[4][3];
     const uint32_t g = lane >> 2u, t = lane & 3u;
     const uint32_t n_local = bid * 32u + warp * 8u;
     const uint32_t r8      = n_local >> 3u;
     const uint32_t P       = W_idx.K >> 6u;
     const uint32_t KB      = W_idx.K >> 5u;
-    const uint64_t pol     = ptx::evict_first_pol();
     const uint32_t m_valid = min(static_cast<uint32_t>(M_TILE), M);
     const uint32_t* rpan   = W_idx.panels + static_cast<size_t>(r8) * P * kPanelWords;
     const uint32_t  g0     = r8 * kGroupsPerRowTile;
     const uint8_t*  sb_row = W_idx.scale + static_cast<size_t>(n_local >> 5u) * KB;
 
-    const uint32_t b0 = __ldg(W_idx.boff + g0), b1 = __ldg(W_idx.boff + g0 + 1u);
-    const uint32_t b2 = __ldg(W_idx.boff + g0 + 2u), b3 = __ldg(W_idx.boff + g0 + 3u), b4 = __ldg(W_idx.boff + g0 + 4u);
     dev::BulkEscReader es;
-    es.issue(sm_esc[warp], W_idx.esc, b0, b4, lane, pol);
     dev::PanelPairRegs pr0, pr1;
-    pr0.load_fast_weft(rpan, 0u, lane, pol);
-    if (2u < P) pr1.load_fast_weft(rpan, 2u, lane, pol);
+    {
+        const uint64_t pol = ptx::evict_first_pol();
+        const uint32_t b0 = __ldg(W_idx.boff + g0), b1 = __ldg(W_idx.boff + g0 + 1u);
+        const uint32_t b2 = __ldg(W_idx.boff + g0 + 2u), b3 = __ldg(W_idx.boff + g0 + 3u), b4 = __ldg(W_idx.boff + g0 + 4u);
+        if (lane == 0u) {
+            const uint32_t pairs = P >> 1u;
+            sm_ge[warp][0]   = ((pairs * 1u) >> 2u) << 1u;
+            sm_ge[warp][1]   = ((pairs * 2u) >> 2u) << 1u;
+            sm_ge[warp][2]   = ((pairs * 3u) >> 2u) << 1u;
+            sm_goff[warp][0] = 32u * (b1 - b0);
+            sm_goff[warp][1] = 32u * (b2 - b0);
+            sm_goff[warp][2] = 32u * (b3 - b0);
+        }
+        __syncwarp();
+        es.issue(sm_esc[warp], W_idx.esc, b0, b4, lane, pol);
+        pr0.load_fast_weft(rpan, 0u, lane, pol);
+        if (2u < P) pr1.load_fast_weft(rpan, 2u, lane, pol);
+    }
 
     if (m_valid < static_cast<uint32_t>(M_TILE)) {
         for (uint32_t u = tid; u < (static_cast<uint32_t>(M_TILE) - m_valid) * 8u; u += 128u) {
@@ -2038,20 +2063,17 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
         }
     };
     issue_smA(0u, 0);
-    const uint32_t pairs = P >> 1u;
-    const uint32_t ge1 = ((pairs * 1u) >> 2u) << 1u, ge2 = ((pairs * 2u) >> 2u) << 1u, ge3 = ((pairs * 3u) >> 2u) << 1u;
-    const uint32_t off1 = 32u * (b1 - b0), off2 = 32u * (b2 - b0), off3 = 32u * (b3 - b0);
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t cur = 0u;
     const uint32_t a_lc = lane >> 4u, ar = (M_TILE == 8) ? (lane & 7u) : (lane & 15u);
     const uint32_t sfa_r = (M_TILE == 8) ? g : ((t & 1u) ? (g + 8u) : g);
     auto run_pair = [&](dev::PanelPairRegs& pr, uint32_t q, int st) {
-        if (q == ge1) cur = off1;
-        if (q == ge2) cur = off2;
-        if (q == ge3) cur = off3;
+        const uint64_t pol = ptx::evict_first_pol();
+        if (q == sm_ge[warp][0]) cur = sm_goff[warp][0];
+        if (q == sm_ge[warp][1]) cur = sm_goff[warp][1];
+        if (q == sm_ge[warp][2]) cur = sm_goff[warp][2];
         Words4 w0, w1;
         pr.template decode<true>(es, cur, true, W_idx.t0, lane, pol, w0, w1);
-        if (q + 4u < P) pr.load_fast_weft(rpan, q + 4u, lane, pol);
         const uint32_t sfb4 = __ldg(reinterpret_cast<const uint32_t*>(sb_row + 2u * q));
         const uint32_t sfa4 = *reinterpret_cast<const uint32_t*>(&smSFA[st][sfa_r][0]);
         uint32_t a0, a1, a2, a3;
@@ -2059,6 +2081,7 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
         ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.x, w0.y, (sfa4 >> 0u) & 255u, (sfb4 >> 0u) & 255u);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(2u + a_lc) ^ (ar & 7u)]); if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
         ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w0.z, w0.w, (sfa4 >> 8u) & 255u, (sfb4 >> 8u) & 255u);
+        if (q + 4u < P) pr.load_fast_weft(rpan, q + 4u, lane, pol);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(4u + a_lc) ^ (ar & 7u)]); if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }
         ptx::mma_m16n8k32_e4m3_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, w1.x, w1.y, (sfa4 >> 16u) & 255u, (sfb4 >> 16u) & 255u);
         ptx::ldmatrix_x4(a0, a1, a2, a3, &smA[st][ar][(6u + a_lc) ^ (ar & 7u)]); if constexpr (M_TILE == 8) { a1 = 0u; a3 = 0u; }

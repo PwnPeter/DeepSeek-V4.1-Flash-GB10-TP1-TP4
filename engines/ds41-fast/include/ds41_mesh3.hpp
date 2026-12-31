@@ -62,7 +62,7 @@ inline bool ring3_parse_switched(const char* value, bool& switched, std::string&
 
 inline bool ring3_parse_chain2(const char* value, bool& chain2, std::string& err, int world = 3) {
     if (!ring3_parse_flag(kTp3Chain2Env, value, chain2, err)) return false;
-    if (!chain2 || world == 3) return true;
+    if (!chain2 || world == kChain3Ranks) return true;
     err = "DS41_TP3_CHAIN2=1 requires three ranks";
     return false;
 }
@@ -565,7 +565,7 @@ bool chain3_chunked_reducescatter(Chain3Links<LinkT> links, const float* in, Out
     return true;
 }
 
-// All ranks learn the same six lengths before sending rows, including empty lists.
+// Split prefill can give rank 2 fewer rows. Agree on each destination's limit before sending any rows.
 template <class LinkT, class ParFn, class OnRxFn>
 bool chain3_host_exchange_entries(
     Chain3Links<LinkT> links, Ring3Entries to_next, Ring3Entries to_prev, size_t entry_bytes, size_t max_rx,
@@ -574,13 +574,15 @@ bool chain3_host_exchange_entries(
     if (rx_total) *rx_total = 0;
     const size_t wire = links.capacity();
     const size_t cap = entry_bytes ? std::min(max_chunk_bytes, wire / 2) / entry_bytes : 0;
-    const uint64_t mine[2] = {to_next.n, to_prev.n};
-    uint64_t lengths[3][2]{};
-    if (!cap || wire < sizeof(mine) || !chain3_host_allgather(links, mine, lengths, sizeof(mine), seq)) return false;
+    struct Counts { uint64_t tx[2], max_rx; };
+    const Counts mine{{to_next.n, to_prev.n}, max_rx};
+    Counts counts[3]{};
+    if (!cap || wire < sizeof(mine) || !chain3_host_allgather(links, &mine, counts, sizeof(mine), seq)) return false;
     seq += 2;
     size_t longest = 0;
-    for (const auto& pair : lengths) for (uint64_t n : pair) {
-        if (n > max_rx || n > SIZE_MAX / entry_bytes) return false;
+    for (int src = 0; src < 3; ++src) for (int k = 0; k < 2; ++k) {
+        const uint64_t n = counts[src].tx[k];
+        if (n > counts[ring_peer_rank(src, k, 3)].max_rx || n > SIZE_MAX / entry_bytes) return false;
         longest = std::max(longest, size_t(n));
     }
     const Ring3Entries tx[2] = {to_next, to_prev};
@@ -601,7 +603,7 @@ bool chain3_host_exchange_entries(
                 },
                 [&](const uint8_t* next, const uint8_t* prev) {
                     for (int k = 0; k < 2; ++k) {
-                        const size_t n = part(lengths[ring_peer_rank(links.rank, k, 3)][1 - k]);
+                        const size_t n = part(counts[ring_peer_rank(links.rank, k, 3)].tx[1 - k]);
                         if (n && !on_rx(k == 0 ? next : prev, n)) return false;
                         if (rx_total) *rx_total += n;
                     }

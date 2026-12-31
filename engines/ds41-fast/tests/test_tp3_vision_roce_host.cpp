@@ -1,5 +1,5 @@
-// DS41_TP3_VISION_ROCE and DS41_TP2_VISION_ROCE: image features from rank 0 to ranks 1 and 2 over the triangle, or to
-// rank 1 over one or two cables, one hop each, instead of management TCP. Runs shipped code on the ring proxies:
+// DS41_TP3_VISION_ROCE and DS41_TP2_VISION_ROCE: image features from rank 0 to ranks 1 and 2 over the triangle or chain, or to
+// rank 1 over one or two cables, instead of management TCP. Runs shipped code on the ring proxies:
 // ClusterMesh::ring_bcast_root0_bytes, the gate around it and its kernels are cut out of the CUDA sources
 // (tests/extract_methods.py). Only the kernels that need a whole warp, the two waits, are written again here.
 
@@ -9,6 +9,7 @@
 #include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp_policy.hpp"
 #include "ds41_vision_roce_bcast.hpp"
+#include "ds41_vision_dp.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -183,8 +184,8 @@ struct Rig {
     std::array<Mesh, 3> mesh;
     size_t slot;
 
-    explicit Rig(size_t slot_bytes, uint64_t initial_seq = 0, bool rsbal = true, bool shared_port = false)
-        : c(true, slot_bytes, slot_bytes, 1u << 16, initial_seq, 65536, shared_port, world, two_cables), slot(slot_bytes) {
+    explicit Rig(size_t slot_bytes, uint64_t initial_seq = 0, bool rsbal = true, bool shared_port = false, bool chain2 = false)
+        : c(true, slot_bytes, slot_bytes, 1u << 16, initial_seq, 65536, shared_port, world, two_cables, chain2), slot(slot_bytes) {
         for (int r = 0; r < world; ++r) {
             GpuDirectRingControl* ctrl = c.ctrl(r);
             ctrl->rsbal_enabled = !rsbal ? 0u : two_cables ? 2u : 1u;
@@ -424,8 +425,8 @@ void test_sizes() {
 }
 
 // Every BF16 pattern: denormals, both zeros, infinities and NaNs with payloads. Bytes are moved, nothing is computed.
-void test_every_bf16_value() {
-    Rig g(1u << 16);
+void test_every_bf16_value(bool chain2 = false) {
+    Rig g(1u << 16, 0, true, false, chain2);
     const size_t rows = (65536 + ds41::kHiddenSize - 1) / ds41::kHiddenSize;
     std::vector<uint8_t> img(rows * kRow);
     for (size_t i = 0; i < img.size() / 2; ++i) {
@@ -487,8 +488,8 @@ void test_rails() {
 
 // Broadcasts between decode ops, over the wrap of the 64-bit sequence. A slot that rank 0 kept would stop the
 // ring two ops later. No rank waits for the others between two ops, and the workers read their slots late.
-void test_between_other_ops(uint64_t initial_seq, bool shared_port) {
-    Rig g(17 * 5120 * 4, initial_seq, true, shared_port);
+void test_between_other_ops(uint64_t initial_seq, bool shared_port, bool chain2 = false) {
+    Rig g(17 * 5120 * 4, initial_seq, true, shared_port, chain2);
     g.c.direct_fabric.start_async(initial_seq + 5);
     unpack_delay_us = 400;
     on_ranks([&](int r) {
@@ -508,7 +509,7 @@ void test_between_other_ops(uint64_t initial_seq, bool shared_port) {
     // come early, but never over a slot that is still read. That also holds for the first one behind a broadcast.
     CHECK((g.c.direct_fabric.early_writes > 0u) == (world == 2), "%llu payloads came early", (unsigned long long)g.c.direct_fabric.early_writes);
     CHECK(g.c.direct_fabric.overwrites == 0u, "a payload came over one that was still read");
-    std::printf("[PASS] test_between_other_ops (%s, first seq %llu%s)\n", cluster(), (unsigned long long)initial_seq,
+    std::printf("[PASS] test_between_other_ops (%s, first seq %llu%s)\n", chain2 ? "chain" : cluster(), (unsigned long long)initial_seq,
                 shared_port ? ", one port" : "");
 }
 
@@ -598,6 +599,100 @@ void test_faults() {
     std::printf("[PASS] test_faults (%s, %d cases)\n", cluster(), cases);
 }
 
+void test_chain_agreement() {
+    namespace dp = ds41::vision_dp;
+    Rig g(65536, 0, true, false, true);
+    for (unsigned requested = 0; requested < 8; ++requested) for (int missing = -1; missing < 3; ++missing) {
+        ClusterCollectiveCaps caps[3]{}, agreed{};
+        for (int r = 0; r < 3; ++r) {
+            caps[r].ring_max_elems = 5120;
+            caps[r].flags = kClusterCapRingDirect;
+            if (r != missing) caps[r].flags |= kClusterCapRingZeroCopy;
+            if (requested & (1u << r)) caps[r].flags |= kClusterCapVisionRoceBcast;
+        }
+        CHECK(agree_cluster_collective_caps(caps, 3, &agreed), "startup caps");
+        const bool roce = requested == 7 && missing == -1;
+        uint64_t digest[3]{};
+        for (int r = 0; r < 3; ++r) {
+            auto& m = g.mesh[r];
+            m.vision_roce_bcast_requested_ = (requested & (1u << r)) != 0;
+            m.vision_roce_bcast_enabled_ = (agreed.flags & kClusterCapVisionRoceBcast) != 0;
+            m.ring_proxy_.direct = r != missing;
+            const auto plan = vr::plan_vision_roce_bcast_rows_state(8, kRow, g.slot, m.vision_roce_transport_state());
+            CHECK(plan.mode == (roce ? vr::VisionBcastMode::Roce : vr::VisionBcastMode::FallbackTcp), "rank %d", r);
+            const auto mode = dp::effective_mode(dp::Setting::On, false, false, false, 3);
+            CHECK(mode == dp::Mode::AlwaysOn, "replicated Vision DP");
+            const auto tag = ds41::fold_tp3_vision_roce_startup_agreement(42, m.vision_roce_bcast_active());
+            CHECK((tag != 42) == roce, "digest uses effective transport");
+            digest[r] = dp::fold_startup_agreement(tag, mode, 3);
+        }
+        CHECK(digest[0] == digest[1] && digest[1] == digest[2], "rank-dependent vision startup");
+    }
+    std::puts("[PASS] chain Vision DP, RoCE/TCP agreement and startup digest");
+}
+
+void test_chain_broadcast() {
+    constexpr size_t cap = kRingSlotRxBytes;
+    {
+        // Even after the hub GPU releases chunk 1, the root must wait for the hub NIC before chunk 4.
+        Rig g(4 * kRow, 0, true, false, true);
+        auto& f = g.c.direct_fabric;
+        f.hold_cq_rank = 1;
+        const auto img = image(4, 4 * g.slot);
+        Result res;
+        std::thread run([&] { res = broadcast(g, img, g.slot, 4); });
+        const auto& root = g.c.ctrl(0)->slots[ring_slot_index(4, 0)];
+        const auto& hub = g.c.ctrl(1)->slots[ring_slot_index(1, 0)];
+        CHECK(wait_until(g.c.ctrl(0), [&] {
+            return ring_host_load_acquire(&root.gpu_ready_seq) == 4 &&
+                   ring_host_load_acquire(&hub.rx_consumed_seq) == 1 && f.payload_bytes >= 6 * g.slot;
+        }), "three chunks in flight, root queued fourth");
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(ring_host_load_acquire(&hub.send_done_seq) != 1 &&
+              ring_host_load_acquire(&root.phase_ready_flag[0].seq) == 1 && f.payload_bytes == 6 * g.slot,
+              "hub granted reuse with a pending forward");
+        f.hold_cq_rank = -1;
+        run.join();
+        check_exact(res, img, 4);
+    }
+    {
+        Rig g(cap, ~0ull - 2, true, false, true);
+        auto& f = g.c.direct_fabric;
+        f.cqe_delay_us = 2000;
+        f.start_async(7);
+        unpack_delay_us = 1000;
+        const auto small = image(1, kRow);
+        check_exact(broadcast(g, small, cap, 1), small, 1);
+        CHECK(f.rail_payloads[0] == 2 && !f.rail_payloads[1], "one rail on each edge");
+        const auto plan = vr::plan_vision_roce_bcast_rows_state(5000, kRow, cap, g.mesh[0].vision_roce_transport_state());
+        CHECK(plan.use_roce() && plan.num_chunks == 5 && plan.chunk_bytes(4) < cap, "four full slots and a tail");
+        for (int r : {1, 2}) CHECK(vr::validate_wire_roce_header(vr::make_wire_roce_header(plan), 5000, kRow,
+            g.mesh[r].vision_roce_chunk_cap_bytes()), "metadata rank %d", r);
+        const auto big = image(2, plan.total_bytes);
+        check_exact(broadcast(g, big, cap, 2), big, 2);
+        unpack_delay_us = 0;
+        CHECK(f.payload_bytes == 2 * (big.size() + small.size()) && f.rail_payloads[1] == 10, "two copies per chunk");
+        CHECK(!f.early_writes && !f.overwrites, "unreleased hub or worker slot");
+    }
+    for (int dst : {1, 2}) for (unsigned rail : {0u, 1u}) {
+        std::atomic<bool> lost{false};
+        Rig g(4 * kRow, 0, true, false, true);
+        g.c.direct_fabric.lose = [&](const DirectFabric::Write& w) {
+            if (!w.n || w.src != dst - 1 || w.dst != dst || w.seq != 4 || w.rail != rail) return false;
+            lost = true;
+            return true;
+        };
+        struck = [&] { return lost.load(); };
+        const auto img = image(3, 16 * kRow);
+        const auto res = broadcast(g, img, g.slot, 3);
+        struck = nullptr;
+        CHECK(lost && !completed(res, dst, 3) && !completed(res, 2, 3), "lost hop to %d rail %u", dst, rail);
+        CHECK(g.mesh[dst].vision_roce_transport_state() == vr::VisionTransportState::Faulted, "sticky fault");
+        check_injection(res, 2, img, 3, false);
+    }
+    std::puts("[PASS] chain Vision 0->1->2, 12 MiB chunks, delayed CQEs, unpack and four rail faults");
+}
+
 // Ends the program if a test does not come back, from a thread of its own.
 struct Watchdog {
     std::atomic<bool> done{false};
@@ -659,9 +754,9 @@ void test_bad_arguments() {
 }
 
 // The host executor of the header knows two and three ranks as well.
-void test_host_executor() {
+void test_host_executor(bool chain2 = false, bool direct = true) {
     for (const bool pipeline : {false, true}) {
-        Cluster3 c(true, 1u << 16, 1u << 16, 1u << 16, ~0ull - 7, 65536, false, world, two_cables);
+        Cluster3 c(direct, 1u << 16, 1u << 16, 1u << 16, ~0ull - 7, 65536, false, world, two_cables, chain2);
         c.direct_fabric.start_async(3);
         for (uint32_t i = 1; i <= 40; ++i) {
             const auto img = image(i, i * 4001);
@@ -678,7 +773,7 @@ void test_host_executor() {
             for (int r = 1; r < world; ++r) CHECK(rx[size_t(r)] == img && ds41::vision::vision_rx_completion_valid(comp[size_t(r)], i), "rank %d", r);
         }
     }
-    std::printf("[PASS] test_host_executor\n");
+    std::printf("[PASS] test_host_executor (%s, %s)\n", chain2 ? "chain" : cluster(), direct ? "Direct-MR" : "two-sided");
 }
 
 } // namespace
@@ -686,6 +781,12 @@ void test_host_executor() {
 int main() {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     test_switch();
+    test_chain_agreement();
+    test_chain_broadcast();
+    test_every_bf16_value(true);
+    test_between_other_ops(~0ull - 40, false, true);
+    test_host_executor(true);
+    test_host_executor(true, false);
     struct { int world; bool two_cables; } const clusters[]{{3, false}, {2, false}, {2, true}};
     for (const auto& k : clusters) {
         world = k.world;

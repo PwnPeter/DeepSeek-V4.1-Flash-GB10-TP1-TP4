@@ -26,7 +26,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         cfg->rank >= cfg->world_size) {
         return DS41_ERR_INVALID_ARG;
     }
-    const bool tp3_opt_in = ds41::tp::parse_enable_tp3(std::getenv(ds41::tp::kEnableTp3Env));
+    const char* tp3_setting = std::getenv(ds41::tp::kEnableTp3Env);
+    const bool tp3_opt_in = ds41::tp::parse_enable_tp3(tp3_setting, std::getenv(ds41::comm::kTp3Chain2Env));
     if (!ds41::tp::runtime_supports_world(static_cast<int>(cfg->world_size), tp3_opt_in)) {
         std::fprintf(stderr,
                      "[ds41_engine] rank=%u world_size=%u is experimental and off by default. Set %s=1 on every rank to use it "
@@ -38,7 +39,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
     const auto& tp_policy = tp_topo.features;
     if (cfg->world_size == 3u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u EXPERIMENTAL world_size=3 enabled by %s=1\n",
-                     cfg->rank, ds41::tp::kEnableTp3Env);
+                     cfg->rank, tp3_setting ? ds41::tp::kEnableTp3Env : ds41::comm::kTp3Chain2Env);
     }
     if (ds41::vision_tp::vision_tp_request_rejected(ds41::vision_tp::env_vision_tp(), cfg->world_size)) {
         std::fprintf(stderr,
@@ -2566,6 +2567,11 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              (vis_cap && engine->vision_async_enabled && engine->cfg.rank == 0 ? DS41_CAP_VISION_ASYNC : 0ULL) |
                              (vis_cap && engine->vision_dp_mode == ds41::vision_dp::Mode::AutoIdle && engine->cfg.rank == 0
                                   ? DS41_CAP_VISION_DP_AUTO : 0ULL);
+    if (engine->cluster.tp3_chain2()) {
+        out_info->capabilities |= DS41_CAP_TP3_CHAIN2;
+        if (vis_cap && engine->cluster.vision_roce_bcast_enabled())
+            out_info->capabilities |= DS41_CAP_TP3_CHAIN2_VISION_ROCE;
+    }
     out_info->startup_digest = engine->startup_digest;
     out_info->cache_namespace_id = engine->cache_namespace_id;
     out_info->max_model_len = engine->cfg.max_model_len ? engine->cfg.max_model_len : ds41::kMaxCtx;

@@ -1641,6 +1641,47 @@ __device__ __forceinline__ float res16_apply_f32(
     return fmaf(lam, tanhf(res16_dot16_u4(u0, u1, h)), z_in);
 }
 
+// res16_apply_f32 for C vocab rows and one latent row in memory, four ranks at a time. The same sums in the same order,
+// but 4 + 4C values are live instead of 16 + 8C, so a kernel that still holds its accumulators does not spill.
+template <int C>
+__device__ __forceinline__ void res16_apply_rows_f32(
+    float (&z)[C],
+    const __nv_bfloat16* __restrict__ u_rank, // [V_local, 16]
+    const int (&v_row)[C],
+    const float* __restrict__ h,              // [16]
+    float lam
+) {
+    if (lam == 0.0f) return;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint64_t el = 0ULL;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(el));
+#endif
+    float lo[C], hi[C];
+    #pragma unroll
+    for (int q = 0; q < kRank; q += 4) {
+        const float h0 = __ldg(h + q), h1 = __ldg(h + q + 1), h2 = __ldg(h + q + 2), h3 = __ldg(h + q + 3);
+        #pragma unroll
+        for (int c = 0; c < C; ++c) {
+            const uint2* u2 = reinterpret_cast<const uint2*>(
+                u_rank + static_cast<size_t>(v_row[c]) * kRank + q);
+            uint2 u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+            asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                         : "=r"(u.x), "=r"(u.y) : "l"(u2), "l"(el));
+#else
+            u = __ldg(u2);
+#endif
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            const float s = fmaf(a.x, h0, a.y * h1) + fmaf(b.x, h2, b.y * h3);
+            float& half = q < 8 ? lo[c] : hi[c];
+            half = (q & 4) ? half + s : s;
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < C; ++c) z[c] = fmaf(lam, tanhf(lo[c] + hi[c]), z[c]);
+}
+
 __device__ __forceinline__ float res16_apply_rank_f32(
     float z_in,
     const __nv_bfloat16* __restrict__ u_rank, // [V_local, R]

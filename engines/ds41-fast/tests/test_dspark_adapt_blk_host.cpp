@@ -143,14 +143,18 @@ void test_leaves_short_block_and_returns() {
         if (blk >= 5 && !to5) to5 = t;
         if (blk == 7) to7 = t;
     }
-    REQUIRE(to5 >= 1 && to5 <= 3 && to7 > to5 && to7 <= 8);
+    REQUIRE(to5 == 1 && to7 == 2); // fast positive cold-start warmup: blk 3 -> 5 on step 1, -> 7 on step 2
     for (int t = 1; t <= 40 && !back; ++t) {
         s.observe(poor, blk, 1, 0);
         blk = wide_block(s.value, 3, 7, 8, 192, 2048);
         if (blk == 3) back = t;
     }
     REQUIRE(back >= 1 && back <= 6);
-    std::printf("[PASS] block 3 -> 5 after %d full steps, -> 7 after %d, back to 3 after %d rejected\n", to5, to7, back);
+    // Prose (run <= kStartScore) must use standard kWeight with zero upward boost.
+    RunScore prose;
+    prose.observe(poor, 3, 3, 1); // expected_run = 1.0 <= 1.5
+    REQUIRE(near(prose.value, kStartScore + kWeight * (1.0f - kStartScore)));
+    std::printf("[PASS] block 3 -> 5 after %d full steps, -> 7 after %d, back to 3 after %d rejected (prose unchanged)\n", to5, to7, back);
 }
 
 // Walks one step the way the engine does: depth plan, compaction plan, then neural or copy drafts per

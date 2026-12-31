@@ -704,8 +704,8 @@ public:
         }
 
         if (tp3_chain2_) {
-            std::fprintf(stderr, "[ds41_engine] rank=%d TP3 chain 0-1-2, %d cable(s), routed TCP control\n",
-                         rank, rank == 1 ? 2 : 1);
+            std::fprintf(stderr, "[ds41_engine] rank=%d DS41_TP3_CHAIN2=1 TP3 chain 0-1-2, %s, routed TCP control\n",
+                         rank, rank == 1 ? "two-cable hub" : rank == 0 ? "next cable only" : "previous cable only");
         } else if (world_size == 3) {
             std::fprintf(stderr, "[ds41_engine] rank=%d world_size=3 %s: next rank through %s,%s, previous rank through %s,%s\n",
                          rank, tp3_switched ? "behind a switch (one port)" : "on direct cables",
@@ -907,6 +907,8 @@ public:
         int log_gid0 = gid0_idx;
         int log_gid1 = gid1_idx;
         for (int p = 0; p < world_size; ++p) {
+            // The hub's last configured devices are for its link to rank 2.
+            if (tp3_chain2_ && rank == 1 && p == 0) continue;
             if (p != rank && peer_links_[static_cast<size_t>(p)]) {
                 const int g0 = peer_links_[static_cast<size_t>(p)]->resolved_gid_idx(0u);
                 const int g1 = peer_links_[static_cast<size_t>(p)]->resolved_gid_idx(1u);
@@ -3803,14 +3805,14 @@ public:
     // Byte Broadcast (`BCAST_ROOT0_BYTES_1HOP`), chunked over `chunk_cap_bytes` (default 12 MiB).
     //   - ZERO `cudaStreamSynchronize`, ZERO CPU/TCP payload bounce!
     //   - Rank 0 stages `d_src_root0[0..total_bytes)` into the registered Direct-MR TX slab
-    //     and RDMA-writes it to every worker over dual-rail RoCE (subject to RSBAL config).
+    //     for delivery over RoCE (subject to RSBAL config).
     //   - The workers invalidate `d_rx_completion` before chunk 0, wait on the NIC-written
     //     `peer_rx_flag[index of rank 0][rail]`, unpack bit-exact bytes into `d_dst_worker`, and
     //     commit `d_rx_completion` after the final chunk ONLY if the ring remains healthy (P0-3).
     //   - On ring4 (DS41_RING4_VISION_ROCE=1) the proxies send the bytes around the ring in both directions,
     //     see GpuDirectRingProxy::run_direct_ring4_bcast. The kernels are the same.
-    //   - With two or three ranks (DS41_TP2_VISION_ROCE, DS41_TP3_VISION_ROCE) every worker is one hop away. There a slot
-    //     is used again only after its last reader has released it, and rank 0 has to do that itself: it receives nothing.
+    //   - TP2/TP3 reuse requires the previous reader's release, including rank 0's explicit release.
+    //     On the open chain rank 1 also drains its forward to rank 2 before granting a new write.
     bool ring_bcast_root0_bytes(
         const void* d_src_root0,
         void* d_dst_worker,

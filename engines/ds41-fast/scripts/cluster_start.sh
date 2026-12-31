@@ -35,6 +35,7 @@
 #   DS41_VERBS            Two <dev>:<gid> RDMA devices (each uses its own RoCEv2 GID index; default: "rocep1s0f0:3,roceP2p1s0f0:3").
 #                         TP=3 on direct cables: four, two for the next rank and two for the previous one
 #   DS41_TP3_CHAIN2       Open TP=3 chain 0-1-2, TCP control on DS41_PEERS (0|1; default: 0)
+#   DS41_TP3_VISION_ROCE  Vision embeddings over RoCE on TP=3 (0|1; default: 1, TCP if unavailable)
 #   DS41_TP3_SWITCHED     TP=3 behind a RoCE switch, one port per node (0|1; default: 0)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
 #   DS41_LIB              Path to libds41_fast.so on each node  (default: ~/ds41-run/libds41_fast.so)
@@ -71,7 +72,7 @@
 #                         TP=1 and 2: 384),
 #                         elastic VMM KV, unified concurrent decode, adaptive prefill slicing,
 #                         C1 fast decode profile, both CDFP16 paths off, persistent spec mem off.
-#                         TP=3 adds DS41_ENABLE_TP3=1, which the engine requires. TP=1 and 2 add
+#                         TP=3 adds DS41_ENABLE_TP3=1. TP=1 and 2 add
 #                         DS41_TP2_AVG_CAP=auto and DS41_TP2_CUDA_GRAPH=1 (docs/tuning.md).
 #
 # Security: rank 0 strictly binds its HTTP listener to 127.0.0.1:<DS41_PORT> (never 0.0.0.0);
@@ -313,7 +314,12 @@ env_default DS41_C1_DUAL_CONF_CUTOFF=1
 env_default DS41_GRAPH_NODE_PRIO=0
 env_default "DS41_KV_PACKED_ONLY=${DS41_KV_PACKED_ONLY:-1}"
 env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-$DEF_ENGRAM_SAFETY_FLOOR_MIB}"
-if [[ "$WORLD_SIZE" == 3 ]]; then env_default DS41_ENABLE_TP3=1; fi # the engine refuses 3 ranks without it
+if [[ "$WORLD_SIZE" == 3 ]]; then
+  env_default DS41_ENABLE_TP3=1
+  if [[ "$DS41_TP3_CHAIN2" == 1 || -n "${DS41_TP3_VISION_ROCE:-}" ]]; then
+    env_default "DS41_TP3_VISION_ROCE=${DS41_TP3_VISION_ROCE:-$DS41_VISION}"
+  fi
+fi
 if nvme_offload_world; then
   # Resident experts per layer: sized from the RAM that is free at boot. A fixed number that does not fit stops the
   # start, and the engine alone would plan one (NvmeOffloadSpec::default_avg_cap). DS41_TP2_* names apply to both
@@ -389,6 +395,25 @@ validate_config() {
     if [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]]; then
       [[ "$DS41_VERBS" =~ ^([A-Za-z0-9_]+:[0-9]+,){3}[A-Za-z0-9_]+:[0-9]+$ ]] \
         || die "DS41_VERBS must be exactly four <ib_dev>:<gid_idx> pairs with 3 ranks: two for the cable to the next rank, two for the previous one; behind a switch set DS41_TP3_SWITCHED=1 (got '$DS41_VERBS')"
+      if [[ "$DS41_TP3_CHAIN2" == 1 ]]; then
+        local rails gid
+        IFS=',' read -r -a rails <<<"$DS41_VERBS"
+        for i in 0 1 2 3; do
+          gid="${rails[$i]##*:}"
+          [[ "$gid" =~ ^[0-9]{1,3}$ ]] && (( 10#$gid <= 255 )) || die "DS41_VERBS GID index must be 0..255"
+          if (( i % 2 )); then
+            (( 10#$gid == 10#${rails[$((i-1))]##*:} )) || die "both rails of each cable must use the same GID"
+          fi
+          for ((j = 0; j < i; j++)); do
+            [[ "${rails[$i]%:*}" != "${rails[$j]%:*}" ]] || die "DS41_VERBS device ${rails[$i]%:*} is listed twice"
+          done
+        done
+        for i in 1 2; do
+          for ((j = 0; j < i; j++)); do
+            [[ "${PEER_LIST[$i]%:*}" != "${PEER_LIST[$j]%:*}" ]] || die "DS41_PEERS needs distinct IPv4 addresses for the open chain"
+          done
+        done
+      fi
     elif [[ "$WORLD_SIZE" == 2 ]]; then
       [[ "$DS41_VERBS" =~ ^[A-Za-z0-9_]+:[0-9]+,[A-Za-z0-9_]+:[0-9]+$ || "$DS41_VERBS" =~ ^([A-Za-z0-9_]+:[0-9]+,){3}[A-Za-z0-9_]+:[0-9]+$ ]] \
         || die "DS41_VERBS must be two (200G dual-rail) or four (400G quad-rail) <ib_dev>:<gid_idx> pairs with 2 ranks (got '$DS41_VERBS')"
@@ -455,6 +480,16 @@ validate_config() {
       DS41_ENABLE_TP3=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "DS41_ENABLE_TP3 must be 0 or 1"
         [[ "$WORLD_SIZE" != 3 || "$p" == DS41_ENABLE_TP3=1 ]] || die "the engine refuses 3 ranks with DS41_ENABLE_TP3=0" ;;
+      DS41_TP3_VISION_ROCE=*)
+        if [[ "$DS41_TP3_CHAIN2" == 1 ]]; then
+          case "$(printf '%s' "${p#*=}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on|'') DS41_TP3_VISION_ROCE=1 ;;
+            0|false|no|off) DS41_TP3_VISION_ROCE=0 ;;
+            *) die "DS41_TP3_VISION_ROCE must be 0 or 1" ;;
+          esac
+        fi ;;
+      DS41_VISION_TP=1)
+        [[ "$DS41_TP3_CHAIN2" == 0 ]] || die "DS41_VISION_TP=1 needs four ranks; use replicated weights and DS41_VISION_DP=1" ;;
       DS41_TP3_CHAIN2=*)
         [[ "$p" == DS41_TP3_CHAIN2=1 && "$DS41_TP3_CHAIN2" == 1 ]] \
           || die "DS41_ENV cannot override launcher setting DS41_TP3_CHAIN2; set it on its own line or in the environment" ;;
@@ -580,6 +615,18 @@ mode_summary() {
   elif [[ "$WORLD_SIZE" == 3 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3-node ring"
   elif [[ "$WORLD_SIZE" == 2 ]]; then vis_str="${vis_str} | 2-node TP2"
   elif [[ "$WORLD_SIZE" == 1 ]]; then vis_str="${vis_str} | 1-node TP1"; fi
+  if [[ "$DS41_TP3_CHAIN2" == 1 ]]; then
+    local base="${PEER_LIST[0]##*:}"
+    vis_str+=" | $(rank_label 1) is the two-cable hub | TCP 1->0:$((base+101)) 2->0:$((base+102)) 1->0:$((base+1)) 2->1:$((base+6))"
+    if [[ "$DS41_VISION" == 1 ]]; then
+      if [[ "$DS41_TP3_VISION_ROCE" == 1 ]]; then vis_str+=" | Vision 0->1->2 (RoCE if agreed, else TCP)"
+      else vis_str+=" | Vision TCP"; fi
+      local setting
+      for setting in "${ENV_WORDS[@]}"; do
+        if [[ "$setting" == DS41_VISION_DP=1 ]]; then vis_str+=" | Vision DP scatter over TCP"; fi
+      done
+    fi
+  fi
   printf 'ds41-fast %s TP%d | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$VERSION" "$WORLD_SIZE" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
@@ -649,6 +696,7 @@ if [[ "$CHECK_FW" == 1 ]]; then
   if [[ "$DRY_RUN" == 1 ]]; then
     ring4_note=""
     [[ "$check_fw_ring4" == 1 ]] && ring4_note=" ring4=1"
+    [[ "$DS41_TP3_CHAIN2" == 1 ]] && ring4_note=" chain 0-1-2 (active rails 2/4/2)"
     echo "check-fw dry-run: world_size=${WORLD_SIZE} hosts=(${HOSTS[*]}) verbs=${DS41_VERBS:-none}${ring4_note}"
     for idx in $RANKS; do
       echo "  $(rank_label "$idx"): read-only probe of driver, CUDA, libcublasLt, ConnectX-7 fw/link, ${DS41_SERVE_BIN}, ${DS41_LIB}, kernel/OS"
@@ -665,7 +713,9 @@ if [[ "$CHECK_FW" == 1 ]]; then
   if [[ "$WORLD_SIZE" != 1 && -n "$DS41_VERBS" ]]; then
     fw_args+=(--verbs "$DS41_VERBS")
   fi
-  if [[ "$check_fw_ring4" == 1 ]]; then
+  if [[ "$DS41_TP3_CHAIN2" == 1 ]]; then
+    fw_args+=(--chain2)
+  elif [[ "$check_fw_ring4" == 1 ]]; then
     fw_args+=(--ring4)
     [[ -n "$check_fw_sparknet_map" ]] && fw_args+=(--sparknet-map "$check_fw_sparknet_map")
   fi
@@ -738,6 +788,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
   expb_check=""
   nvme_offload_world && expb_check=" + rank<r>.experts.bin (DS41EXPB)"
   echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across ${WORLD_SIZE} ranks + rank packs${expb_check} + L1/L14 Engram${engram_check} + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
+  if [[ "$DS41_TP3_CHAIN2" == 1 ]]; then echo "chain pre-flight: Python 3 checks active rails 2/4/2 and TCP routes before launch"; fi
   exit 0
 fi
 
@@ -1231,6 +1282,20 @@ for idx in $RANKS; do
   fi
 done
 [[ "$rc" == 0 && -n "$ref" ]] || die "pre-flight failed; nothing started"
+if [[ "$DS41_TP3_CHAIN2" == 1 ]]; then
+  probe="$(cat "$SCRIPT_DIR/check_chain2.py")" || die "cannot load chain pre-flight"
+  chain_rank() {
+    remote "${HOSTS[$1]}" "python3 - \"\$@\" <<'PY'
+$probe
+PY" "$1" "$DS41_PEERS" "$DS41_VERBS"
+  }
+  fanout chain_rank
+  for idx in $RANKS; do
+    if [[ "${FAN_RC[$idx]}" != 0 ]]; then show_rank_output chain_rank "$idx"; rc=1; fi
+  done
+  [[ "$rc" == 0 ]] || die "chain pre-flight failed; check both cables at rank 1 and TCP routes on DS41_PEERS; nothing started"
+  echo "chain pre-flight OK (active rails 2/4/2, TCP control and QP setup)"
+fi
 read -r ref_bin ref_lib ref_man ref_tok ref_glp <<<"$ref"
 echo "pre-flight OK (ds41-serve ${ref_bin}, libds41_fast.so ${ref_lib}, manifest ${ref_man}, tokenizer ${ref_tok}${DS41_GLP_FILE:+, glp ${ref_glp}})"
 

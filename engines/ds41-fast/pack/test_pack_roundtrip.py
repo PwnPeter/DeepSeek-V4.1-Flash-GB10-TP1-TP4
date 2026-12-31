@@ -407,34 +407,35 @@ def test_pack_model_and_aux_tables_e2e(build_dir: str) -> None:
             f.seek(usc_off); usc_b = f.read(sv * 4)
             assert hashlib.sha256(vt_b + uq_b + usc_b).digest() == ssha
 
-        # E. Test TP4 Engram Shard Splitter (including non-divisible L14 = 101 rows!)
-        eng_m = aux.split_engram_shards(model_dir, aux_dir, world_size=4, engram_layers=(1, 14), chunk_mib=1, verbose=False)
-        assert eng_m["row_bytes"] == 264 and eng_m["rows_per_page"] == 15 and eng_m["page_pad_bytes"] == 136
-        assert eng_m["layers"]["1"]["part_rows"] == 30
-        assert eng_m["layers"]["14"]["part_rows"] == 26  # ceil(101 / 4) = 26 -> ranks get 26, 26, 26, 23!
-        assert [r["local_rows"] for r in eng_m["layers"]["14"]["ranks"]] == [26, 26, 26, 23]
+        # E. Recover every native Engram row for even and short last shards.
+        for world, l1_part, l14_counts in ((4, 30, [26, 26, 26, 23]), (3, 40, [34, 34, 33])):
+            eng_m = aux.split_engram_shards(model_dir, aux_dir, world_size=world, engram_layers=(1, 14), chunk_mib=1, verbose=False)
+            assert eng_m["row_bytes"] == 264 and eng_m["rows_per_page"] == 15 and eng_m["page_pad_bytes"] == 136
+            assert eng_m["layers"]["1"]["part_rows"] == l1_part
+            assert eng_m["layers"]["14"]["part_rows"] == l14_counts[0]
+            assert [r["local_rows"] for r in eng_m["layers"]["14"]["ranks"]] == l14_counts
 
-        for lid, orig_w, orig_s, total_rows in ((1, l1_w, l1_s, l1_rows), (14, l14_w, l14_s, l14_rows)):
-            lmeta = eng_m["layers"][str(lid)]
-            part_rows = lmeta["part_rows"]
-            # Check file SHA-256 and 136B zero page padding on every rank shard
-            for rinfo in lmeta["ranks"]:
-                epath = os.path.join(aux_dir, rinfo["filename"])
-                raw_file = open(epath, "rb").read()
-                assert len(raw_file) == rinfo["file_bytes"] and len(raw_file) % 4096 == 0
-                assert hashlib.sha256(raw_file).hexdigest() == rinfo["sha256"]
-                for p_idx in range(rinfo["num_pages"]):
-                    pad_slice = raw_file[p_idx * 4096 + 3960 : (p_idx + 1) * 4096]
-                    assert pad_slice == b"\x00" * 136, f"Non-zero page pad in {rinfo['filename']} page {p_idx}"
+            for lid, orig_w, orig_s, total_rows in ((1, l1_w, l1_s, l1_rows), (14, l14_w, l14_s, l14_rows)):
+                lmeta = eng_m["layers"][str(lid)]
+                part_rows = lmeta["part_rows"]
+                # Check file SHA-256 and 136B zero page padding on every rank shard
+                for rinfo in lmeta["ranks"]:
+                    epath = os.path.join(aux_dir, rinfo["filename"])
+                    raw_file = open(epath, "rb").read()
+                    assert len(raw_file) == rinfo["file_bytes"] and len(raw_file) % 4096 == 0
+                    assert hashlib.sha256(raw_file).hexdigest() == rinfo["sha256"]
+                    for p_idx in range(rinfo["num_pages"]):
+                        pad_slice = raw_file[p_idx * 4096 + 3960 : (p_idx + 1) * 4096]
+                        assert pad_slice == b"\x00" * 136, f"Non-zero page pad in {rinfo['filename']} page {p_idx}"
 
-            # Recover EVERY global row via exact owner = g // part_rows, local = g - owner * part_rows!
-            for g in range(total_rows):
-                owner = g // part_rows
-                local = g - owner * part_rows
-                epath = os.path.join(aux_dir, f"engram_L{lid}_rank{owner}.bin")
-                rw, rs = aux.unpack_engram_row_from_packed4k(epath, local, eng_dim, eng_sc)
-                assert rw == orig_w[g * eng_dim : (g + 1) * eng_dim], f"L{lid} weight mismatch at row {g}"
-                assert rs == orig_s[g * eng_sc : (g + 1) * eng_sc], f"L{lid} scale mismatch at row {g}"
+                # Recover EVERY global row via exact owner = g // part_rows, local = g - owner * part_rows!
+                for g in range(total_rows):
+                    owner = g // part_rows
+                    local = g - owner * part_rows
+                    epath = os.path.join(aux_dir, f"engram_L{lid}_rank{owner}.bin")
+                    rw, rs = aux.unpack_engram_row_from_packed4k(epath, local, eng_dim, eng_sc)
+                    assert rw == orig_w[g * eng_dim : (g + 1) * eng_dim], f"L{lid} weight mismatch at row {g}"
+                    assert rs == orig_s[g * eng_sc : (g + 1) * eng_sc], f"L{lid} scale mismatch at row {g}"
 
 
 def test_tp_shard_range() -> None:

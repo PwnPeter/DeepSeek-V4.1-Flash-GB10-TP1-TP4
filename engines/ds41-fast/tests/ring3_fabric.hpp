@@ -93,6 +93,7 @@ struct DirectFabric {
     std::atomic<uint64_t> second_sender{0}; // payload from `next` before the one from `prev` had landed
     size_t bulk_bytes = SIZE_MAX;
     std::atomic<int> cqe_delay_us{0};
+    std::atomic<int> hold_cq_rank{-1};    // delay send completions on this rank only
     std::atomic<int> cq_error_rank{-1};    // its completion queues report an error
     std::atomic<int> fail_rank{-1};        // posts of this rank fail from number `fail_at` on
     std::atomic<int> fail_at{0};
@@ -168,6 +169,7 @@ struct DirectFabric {
     }
     int poll(int src, int dst, uint32_t rail, uint64_t* out, int max) {
         if (cq_error_rank == src) return -1;
+        if (hold_cq_rank == src) return 0;
         std::lock_guard<std::mutex> lk(ranks[src].mtx);
         auto& q = ranks[src].cq[dst][rail];
         int n = 0;

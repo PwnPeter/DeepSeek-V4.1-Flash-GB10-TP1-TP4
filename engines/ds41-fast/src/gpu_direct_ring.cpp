@@ -534,7 +534,7 @@ void free_host_numa_buffer(GpuDirectRingAllocation& alloc) noexcept {
 
 bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& cfg) {
     release();
-    if (!ring_world_supported(cfg.world_size) || (cfg.tp3_chain2 && cfg.world_size != 3) ||
+    if (!ring_world_supported(cfg.world_size, cfg.tp3_chain2) ||
         cfg.rank < 0 || cfg.rank >= cfg.world_size ||
         cfg.slot_tx_bytes == 0u || cfg.slot_rx_bytes == 0u ||
         std::max({cfg.slot_tx_bytes, cfg.slot_rx_bytes, cfg.slot_aux_bytes}) > SIZE_MAX - (kGpuDirectRingPageAlign - 1u)) {
@@ -1211,7 +1211,7 @@ bool GpuDirectRingProxy::start(
 ) {
     stop();
     if (!ctrl || !transport) return false;
-    if (!ring_world_supported(cfg.world_size) ||
+    if (!ring_world_supported(cfg.world_size, transport->tp3_chain2()) ||
         // A world-3 slab has no third rx buffer, so it must never meet a world-4 proxy (or vice versa).
         static_cast<uint32_t>(cfg.world_size) != ctrl->world_size ||
         cfg.rank < 0 || cfg.rank >= cfg.world_size ||
@@ -1221,8 +1221,7 @@ bool GpuDirectRingProxy::start(
         cfg.initial_seq != ctrl->initial_seq ||
         transport->rank() != cfg.rank ||
         transport->world_size() != cfg.world_size ||
-        (transport->tp3_chain2() && (cfg.world_size != 3 || transport->shared_port() ||
-                                   !ctrl->chain3_relay[0][0])) ||
+        (transport->tp3_chain2() && (transport->shared_port() || !ctrl->chain3_relay[0][0])) ||
         transport->max_msg_bytes() == 0u) {
         return false;
     }
@@ -2952,6 +2951,7 @@ struct GpuDirectRingProxy::PeerPlan {
     uint8_t*       rx[kGpuDirectRingPeers]{};       // exchange_round path only
     size_t         rx_bytes[kGpuDirectRingPeers]{}; // also the length to relay for chain all-gathers
     size_t         remote_rx_off = 0u;              // Direct-MR: offset inside the peer's rx_buf
+    bool           distinct = false;                // each peer gets its own slice, including rooted QTAIL
     bool           send[kGpuDirectRingPeers]{true, true, true};
     // Rendezvous: `send_ready` grants this rank's slot to a peer, `wait_ready` holds every write until
     // that peer's grant for `seq` is here. See ring_uses_rx_credit. In a four-rank BCAST entering `seq`
@@ -3092,12 +3092,12 @@ uint32_t GpuDirectRingProxy::run_ring4_paired_rs(
     return finish_posting(slot, slot_idx, seq, ok) ? kRingStatusOk : kRingStatusTransportFailed;
 }
 
-// DS41_TP3_MOE_2WAVE_AR (ds41_tp3_moe_2wave.hpp): an FP32 all-reduce over the triangle in two waves. The GPU
+// DS41_TP3_MOE_2WAVE_AR (ds41_tp3_moe_2wave.hpp): an FP32 all-reduce over three ranks in two waves. The GPU
 // submits the op before it has computed the payload, and rings gpu_wave_ready_seq[w] when wave w is complete.
 //
 // A peer gets a wave once the GPU has rung for it and the peer has granted its slot, and always wave 0 before
 // wave 1: the flag of wave 1 is the only one the peer's GPU waits for. A peer that grants late does not hold
-// up the other one.
+// up the other one on a triangle. The chain needs both physical grants before forwarding.
 uint32_t GpuDirectRingProxy::run_mesh3_2wave(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
 ) {
@@ -3121,7 +3121,10 @@ uint32_t GpuDirectRingProxy::run_mesh3_2wave(
                 p.tx_bytes[k] = p.rx_bytes[k] = part.bytes;
             }
             const uint32_t st = post_chain3(slot, slot_idx, seq, p, false, w);
-            if (st != kRingStatusOk) return st;
+            if (st != kRingStatusOk) {
+                finish_posting(slot, slot_idx, seq, false);
+                return st;
+            }
             wormhole_waves_dispatched_.fetch_add(1u, std::memory_order_relaxed);
         }
         if (!finish_posting(slot, slot_idx, seq, true)) return kRingStatusTransportFailed;
@@ -3194,7 +3197,7 @@ uint32_t GpuDirectRingProxy::post_chain3(
 ) noexcept {
     const int self = cfg_.rank;
     const int root = ring_op_root(slot.op);
-    const bool distinct = round1 || p.tx[0] != p.tx[1];
+    const bool distinct = round1 || p.distinct;
     const auto flags = [&](int k) {
         if (wave == 0) return slot.peer_wave_rx_flag[k][0];
         return round1 ? slot.peer_rx_flag_r1[k] : slot.peer_rx_flag[k];
@@ -3204,8 +3207,14 @@ uint32_t GpuDirectRingProxy::post_chain3(
     };
     const auto wait = [&](const RingPeerRxFlag* f, bool both = false) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool watch_wave1 = wave == 0 && f == &slot.gpu_wave_ready_seq[0];
         for (uint32_t spins = 0; !ring_seq_reached(ring_host_load_acquire(&f[0].seq), seq) ||
              (both && !ring_seq_reached(ring_host_load_acquire(&f[1].seq), seq)); ++spins) {
+            if (watch_wave1 && ring_seq_reached(ring_host_load_acquire(&slot.gpu_wave_ready_seq[1].seq), seq)) {
+                if (!ring_seq_reached(ring_host_load_acquire(&f[0].seq), seq))
+                    wormhole_ooo_waves_.fetch_add(1u, std::memory_order_relaxed);
+                watch_wave1 = false;
+            }
             if (stopped() || ((spins & 3u) == 0 && !reap_direct_send_cqes())) return false;
             if ((spins & 4095u) == 0 && std::chrono::steady_clock::now() > deadline) {
                 ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
@@ -3260,7 +3269,8 @@ uint32_t GpuDirectRingProxy::post_chain3(
         if (root >= 0 && src != root) continue;
         const int dst = 2 - src;
         const int j = ring_peer_index(dst, src, 3);
-        // RS sends the destination's length, AG sends the source's length.
+        // Only RSAG round 1 varies by destination. AG varies by source. All one-round slices
+        // have the same wire size, even QTAIL where the hub receives from 2 and sends no local slice.
         const size_t n = round1 ? p.tx_bytes[1 - k] : p.rx_bytes[k];
         const auto* ready = distinct ? slot.peer_wave_rx_flag_r1[k][0] : flags(k);
         const auto* data = distinct ? ctrl_->chain3_relay[slot_idx][k] : slot.rx_buf[k] + off;
@@ -3409,10 +3419,9 @@ bool ring_op_shape(GpuDirectRingOp op, RingOpShape& s) noexcept {
 }
 } // namespace
 
-// Every one-round op, both world sizes. Payloads above pairwise_min_bytes are paced: four ranks
+// Every one-round op. Payloads above pairwise_min_bytes are paced: four ranks
 // behind a switch run conflict-free pairwise phases (one sender per receiver) or the switchless
-// 4-ring schedule; three ranks have one cable per peer and only need the receive credit, which they
-// take for every op.
+// 4-ring schedule. TP3 takes receive credit for every op and the chain relays the far peer via rank 1.
 uint32_t GpuDirectRingProxy::run_peer_exchange(
     GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
 ) {
@@ -3443,6 +3452,7 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
     const bool paced = shape.bulk && nbytes > cfg_.pairwise_min_bytes;
     const bool credit = ring_uses_rx_credit_for_op(world, slot.op, nbytes, cfg_.pairwise_min_bytes);
     PeerPlan p{};
+    p.distinct = shape.tx != RingOpShape::kSame;
     p.wait_ready = credit || root >= 0;
     p.one_sender = (world == 3) && paced && transport_->shared_port();
     p.far_first  = shape.far_first && is_ring4_;

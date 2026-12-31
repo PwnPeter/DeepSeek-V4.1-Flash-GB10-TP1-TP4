@@ -1,13 +1,15 @@
-DeepSeek V4.1 Flash on NVIDIA DGX Spark GB10 (TP3 & TP4) — 100% Native Weights
+DeepSeek V4.1 Flash on NVIDIA DGX Spark GB10 (TP4 / TP3 / TP2 / TP1) — 100% Native Weights
 Copyright (c) 2026 PwnPeter
 
-All engine optimizations, promoted SM 12.1a decode defaults, CU_MEM_HOST_NUMA
-RoCE transport staging, open 2-cable TP3 chain transport (DS41_TP3_CHAIN2=1),
-opt-in stable-thinking prefix encoding, custom SM 12.1a CUDA kernels, 8-way
-scan-resistant SLRU Disk-Engram row caching, 2-cable net-sircl TP3 runtime
-integration, build/launch/benchmark scripts, test suites, visual assets, and
-documentation added or modified in this repository are Copyright (c) 2026
-PwnPeter.
+All engine optimizations, promoted SM 12.1a decode defaults, 0-ULP register-spill
+elimination across SM 12.1a hot kernels, fast adapt_blk speculative warmup,
+CU_MEM_HOST_NUMA RoCE transport staging, full native open 2-cable TP3 chain
+serving with Vision RoCE forwarding (DS41_TP3_CHAIN2=1), opt-in stable-thinking
+prefix encoding, multi-stage Docker/Podman container recipe, custom SM 12.1a
+CUDA kernels, 8-way scan-resistant SLRU Disk-Engram row caching, 2-cable
+net-sircl TP3 runtime integration, build/launch/benchmark scripts, test suites,
+visual assets, and documentation added or modified in this repository are
+Copyright (c) 2026 PwnPeter.
 
 License Breakdown:
 - engines/ds41-fast/: MIT License (see engines/ds41-fast/LICENSE and

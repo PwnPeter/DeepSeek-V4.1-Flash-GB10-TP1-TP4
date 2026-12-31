@@ -8,7 +8,7 @@
 constexpr uint32_t kCtrlMagic                  = 0x4453434Du; // "DSCM"
 constexpr uint32_t kCtrlHandshakeMagic         = 0x44535357u; // "DSSW" (switched RoCE)
 constexpr uint32_t kCtrlHandshakeSparknetMagic = 0x4453534Eu; // "DSSN" (sparknet Direct-MR)
-constexpr uint32_t kCtrlHandshakeTp3Chain2Magic = 0x44534332u; // "DSC2" (open 0-1-2 chain)
+constexpr uint32_t kCtrlHandshakeTp3Chain2Magic = 0x44534333u; // "DSC3" (open chain with per-rank Engram limits)
 constexpr uint32_t kCtrlHandshakeTp3SwitchedMagic = 0x44535333u; // "DSS3" (three ranks behind a switch)
 
 // The first message between ranks. Ranks that use different links refuse each other here, before any RDMA setup.

@@ -36,6 +36,8 @@ extern "C" {
 // 1ULL << 12 and the request flag 1u << 2: v0.19.0 only, "a grammar follows this submit". Do not use them again.
 #define DS41_CAP_TOKEN_FILTER      (1ULL << 13) // top_p < 1, top_k > 0 and min_p > 0 also at temperature > 0
 #define DS41_CAP_VISION_DP_AUTO    (1ULL << 14) // idle-cluster multi-image Vision DP coexists with DS41_CAP_VISION_ASYNC
+#define DS41_CAP_TP3_CHAIN2        (1ULL << 15) // open RoCE chain with rank 1 forwarding
+#define DS41_CAP_TP3_CHAIN2_VISION_ROCE (1ULL << 16) // negotiated feature broadcast, independent of Vision DP
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u

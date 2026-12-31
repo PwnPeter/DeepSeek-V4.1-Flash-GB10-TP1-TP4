@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="920" height="158" viewBox="0 0 920 158">
-  <title>Prompt 80K: 16,228 tok/s &#183; Decode 1 user: 87.4 prose / 170.6 code &#183; Decode 8 users: 562.6 tok/s &#183; 100K Context: 84.4 tok/s</title>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="920" height="164" viewBox="0 0 920 164">
+  <title>Prompt 80K: 15,824 tok/s (TP4) &#183; Decode 1u: 87.3 prose / 169.7 code &#183; Decode 8u: 561.9 tok/s &#183; 100K Context: 83.9 tok/s</title>
   <g fill="#161b22" stroke="#30363d" stroke-width="1">
-    <rect x="0.5" y="6.5" width="218" height="145" rx="12"/>
-    <rect x="234.5" y="6.5" width="218" height="145" rx="12"/>
-    <rect x="468.5" y="6.5" width="218" height="145" rx="12"/>
-    <rect x="702.5" y="6.5" width="217" height="145" rx="12"/>
+    <rect x="0.5" y="6.5" width="218" height="151" rx="12"/>
+    <rect x="234.5" y="6.5" width="218" height="151" rx="12"/>
+    <rect x="468.5" y="6.5" width="218" height="151" rx="12"/>
+    <rect x="702.5" y="6.5" width="217" height="151" rx="12"/>
   </g>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <g font-size="12" font-weight="500" fill="#8b949e">
@@ -14,22 +14,22 @@
       <text x="720" y="34">100K Context (TP4)</text>
     </g>
     <g font-size="31" font-weight="700" fill="#f0f6fc">
-      <text x="18" y="77">16,228<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="252" y="77">87.4<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="486" y="77">562.6<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="720" y="77">84.4<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="18" y="77">15,824<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="252" y="77">87.3<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="486" y="77">561.9<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="720" y="77">83.9<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
     </g>
     <g font-size="11.5" font-weight="500" fill="#3fb950">
-      <text x="18" y="109">15,770 @ 138.7K &#183; +9.1%</text>
-      <text x="252" y="109">170.6 code &#183; 179.7 greedy</text>
-      <text x="486" y="109">C4: 380.1 (+25.1% vs v1.1)</text>
-      <text x="720" y="109">C4: 274.7 (4/4) &#183; 96 s boot</text>
+      <text x="18" y="109">15,040 @ 138.7K &#183; +5.5%</text>
+      <text x="252" y="109">169.7 code &#183; 179.7 greedy</text>
+      <text x="486" y="109">C4: 384.2 (+12.0% vs stock)</text>
+      <text x="720" y="109">4&#215;100K: 270.5 (4/4) &#183; 0 ULP</text>
     </g>
-    <g font-size="11.5" font-weight="500" fill="#8b949e">
-      <text x="18" y="130">15,242 warm &#183; TP3: 8,815</text>
-      <text x="252" y="130">+11.2% code &#183; TP3: 103.3</text>
-      <text x="486" y="130">543.1 agg &#183; TP3 C4: 182.8</text>
-      <text x="720" y="130">Vision 0.39 s &#183; 0 ULP</text>
+    <g font-size="10.5" font-weight="500" fill="#58a6ff">
+      <text x="18" y="132">TP3 12,254 &#183; TP2 7,748 &#183; TP1 3,150</text>
+      <text x="252" y="132">TP3 123.8 &#183; TP2 89.2 &#183; TP1 22.2</text>
+      <text x="486" y="132">TP3 404.3 &#183; TP2 209.1 &#183; TP1 42.2</text>
+      <text x="720" y="132">TP3 62.1 &#183; TP2 37.7 &#183; TP1 10.5</text>
     </g>
   </g>
 </svg>

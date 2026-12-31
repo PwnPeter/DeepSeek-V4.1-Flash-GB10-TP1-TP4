@@ -1711,10 +1711,6 @@ void dspark_moe_w2_fused_combine_kernel(
     const int lane     = tid & 31;
     const int g        = lane >> 2;
     const int t        = lane & 3;
-    const int a_lane_r = lane & 15;
-    const int a_lane_c = lane >> 4;
-    const int ep_r     = tid >> 3;
-    const int ep_sub   = tid & 7;
 
     __shared__ float* sm_dmr_tx;
     if constexpr (DIRECT_MR) {
@@ -1733,14 +1729,10 @@ void dspark_moe_w2_fused_combine_kernel(
         }
         __syncthreads();
     }
-    float* const eff_out = DIRECT_MR ? sm_dmr_tx : moe_out;
 
     const int n_act = *d_num_active;
     const int n_ntiles    = (N + N_CTA - 1) / N_CTA;
     const int total_tasks = (n_act > 0) ? (n_act * n_ntiles) : 0;
-
-    const uint64_t ef = detail::evict_first_pol();
-    const uint64_t el = detail::evict_last_pol();
 
     __shared__ __align__(16) uint4    smA[M_TILE][SM_A_STRIDE];
     __shared__ __align__(16) uint32_t smSFA[M_TILE][SFW];
@@ -1753,8 +1745,7 @@ void dspark_moe_w2_fused_combine_kernel(
     __shared__ uint8_t  sm_slot[M_TILE];
     __shared__ int32_t  sm_task;
 
-    const int col_w    = warp_id * 8 + g;
-    const int local_c0 = warp_id * 8 + t * 2;
+    const int col_w = warp_id * 8 + g;
 
     int static_task = static_cast<int>(blockIdx.x);
     while (true) {
@@ -1783,11 +1774,11 @@ void dspark_moe_w2_fused_combine_kernel(
 
         const int e = active_exp[ei];
         const uint8_t* w2_e  = w2_ptrs[e];
-        const uint8_t* s2_e  = s2_ptrs[e];
-        const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
 
         if constexpr (NUM_CHUNKS == 1) {
         if (tid < N_CTA) {
+            const uint8_t* s2_e  = s2_ptrs[e];
+            const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
             if constexpr (K_BLKS == 24) {
                 uint32_t w[6];
                 ds41::decode_moe_opt::detail::decode_row_scales_24(s2_e, o2_e, n_cta_base + tid, N, w);
@@ -1805,8 +1796,7 @@ void dspark_moe_w2_fused_combine_kernel(
 
         for (int m_off = 0; m_off < m_cnt; m_off += M_TILE) {
             const int m_valid   = min(M_TILE, m_cnt - m_off);
-            const int m_sub_act = (m_valid + 15) >> 4;
-            const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
+            const bool last_m   = (m_off + M_TILE >= m_cnt);
 
             if (tid < m_valid) {
                 sm_tok[tid]  = __ldg(expert_rows + p0 + m_off + tid);
@@ -1817,6 +1807,7 @@ void dspark_moe_w2_fused_combine_kernel(
                 constexpr int CHUNK_DIM = W2Geom::kChunkDim;
                 constexpr int CHUNK_U4  = CHUNK_DIM >> 4;
                 auto issue_nl_chunk = [&](int nl_idx, int kc, uint4 wreg[5]) {
+                    const uint64_t w_pol = last_m ? detail::evict_first_pol() : detail::evict_last_pol();
                     const int n_tile = n_cta_base + nl_idx * 32;
                     const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
                         w2_e + static_cast<size_t>(n_tile) * W2_ROW_BYTES);
@@ -1856,18 +1847,20 @@ void dspark_moe_w2_fused_combine_kernel(
 
                 uint4 wreg[5];
                 issue_nl_chunk(0, 0, wreg);
-                const int tot_a_u4 = m_valid * CHUNK_U4;
 
                 #pragma unroll 1
                 for (int kc = 0; kc < NUM_CHUNKS; ++kc) {
                     if (kc > 0) __syncthreads();
                     if (tid < N_CTA) {
+                        const uint8_t* s2_e  = s2_ptrs[e];
+                        const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
                         uint32_t w0, w1, w2, w3, w4;
                         ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
                             s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
                         smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2;
                         smSFB[tid][3] = w3; smSFB[tid][4] = w4;
                     }
+                    const int tot_a_u4 = m_valid * CHUNK_U4;
                     for (int u = tid; u < tot_a_u4; u += 128) {
                         const int mr  = u / CHUNK_U4;
                         const int c16 = u - mr * CHUNK_U4;
@@ -1887,27 +1880,13 @@ void dspark_moe_w2_fused_combine_kernel(
                     store_nl_chunk(wreg);
                     __syncthreads();
 
-                    uint32_t sfa[M_SUB][5];
                     #pragma unroll
-                    for (int ms = 0; ms < M_SUB; ++ms) {
-                        if (ms < m_sub_act) {
-                            const int r0 = ms * 16 + g;
-                            const int row = r0 + (t & 1) * 8;
-                            const int sr = row < m_valid ? row : 0;
-                            sfa[ms][0] = smSFA[sr][0]; sfa[ms][1] = smSFA[sr][1];
-                            sfa[ms][2] = smSFA[sr][2]; sfa[ms][3] = smSFA[sr][3];
-                            sfa[ms][4] = smSFA[sr][4];
-                        }
-                    }
-
-                    #pragma unroll 1
-                    for (int nl = 0; nl < num_nl; ++nl) {
+                    for (int nl = 0; nl < N_LOOPS; ++nl) {
+                        if (nl >= num_nl) break;
                         if (nl + 1 < num_nl) issue_nl_chunk(nl + 1, kc, wreg);
                         else if (kc + 1 < NUM_CHUNKS) issue_nl_chunk(0, kc + 1, wreg);
 
                         const int sf_row = nl * 32 + col_w;
-                        const uint32_t sf0 = smSFB[sf_row][0], sf1 = smSFB[sf_row][1],
-                                       sf2 = smSFB[sf_row][2], sf3 = smSFB[sf_row][3], sf4 = smSFB[sf_row][4];
 
                         auto step_kb = [&](auto bid_tag, int kb, uint32_t sfb_pk, int q_idx) {
                             constexpr int bid = decltype(bid_tag)::value;
@@ -1919,37 +1898,34 @@ void dspark_moe_w2_fused_combine_kernel(
                             detail::expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
                             #pragma unroll
                             for (int ms = 0; ms < M_SUB; ++ms) {
-                                if (ms < m_sub_act) {
-                                    const int row = ms * 16 + a_lane_r;
+                                if (ms * 16 < m_valid) {
+                                    const int row = ms * 16 + (lane & 15);
                                     const int ar = row < m_valid ? row : 0;
-                                    const int ac = kb * 2 + a_lane_c;
+                                    const int ac = kb * 2 + (lane >> 4);
+                                    const int srow = ms * 16 + g + (t & 1) * 8;
+                                    const int sr = srow < m_valid ? srow : 0;
                                     uint32_t a0, a1, a2, a3;
                                     detail::ldmatrix_x4(a0, a1, a2, a3, &smA[ar][ac ^ (ar & 7)]);
                                     detail::mma_m16n8k32_e4m3_e2m1_bid<bid>(
                                         dc0[nl][ms], dc1[nl][ms], dc2[nl][ms], dc3[nl][ms],
-                                        a0, a1, a2, a3, b0, b1, sfa[ms][q_idx], sfb_pk);
+                                        a0, a1, a2, a3, b0, b1, smSFA[sr][q_idx], sfb_pk);
                                 }
                             }
                         };
 
-                        step_kb(std::integral_constant<int, 0>{},  0, sf0, 0);
-                        step_kb(std::integral_constant<int, 1>{},  1, sf0, 0);
-                        step_kb(std::integral_constant<int, 2>{},  2, sf0, 0);
-                        step_kb(std::integral_constant<int, 3>{},  3, sf0, 0);
-                        step_kb(std::integral_constant<int, 0>{},  4, sf1, 1);
-                        step_kb(std::integral_constant<int, 1>{},  5, sf1, 1);
-                        step_kb(std::integral_constant<int, 2>{},  6, sf1, 1);
-                        step_kb(std::integral_constant<int, 3>{},  7, sf1, 1);
-                        step_kb(std::integral_constant<int, 0>{},  8, sf2, 2);
-                        step_kb(std::integral_constant<int, 1>{},  9, sf2, 2);
-                        step_kb(std::integral_constant<int, 2>{}, 10, sf2, 2);
-                        step_kb(std::integral_constant<int, 3>{}, 11, sf2, 2);
-                        step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
-                        step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
-                        step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
-                        step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
-                        step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
-                        step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
+                        #pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const uint32_t sfq = smSFB[sf_row][q];
+                            step_kb(std::integral_constant<int, 0>{}, q * 4 + 0, sfq, q);
+                            step_kb(std::integral_constant<int, 1>{}, q * 4 + 1, sfq, q);
+                            step_kb(std::integral_constant<int, 2>{}, q * 4 + 2, sfq, q);
+                            step_kb(std::integral_constant<int, 3>{}, q * 4 + 3, sfq, q);
+                        }
+                        {
+                            const uint32_t sf4 = smSFB[sf_row][4];
+                            step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
+                            step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
+                        }
 
                         if (nl + 1 < num_nl) {
                             __syncthreads();
@@ -1974,8 +1950,14 @@ void dspark_moe_w2_fused_combine_kernel(
                     }
                 }
 
-                #pragma unroll 1
-                for (int nl = 0; nl < num_nl; ++nl) {
+                const int local_c0 = warp_id * 8 + t * 2;
+                const int ep_r     = tid >> 3;
+                const int ep_sub   = tid & 7;
+                const uint64_t el  = detail::evict_last_pol();
+                float* const eff_out = DIRECT_MR ? sm_dmr_tx : moe_out;
+                #pragma unroll
+                for (int nl = 0; nl < N_LOOPS; ++nl) {
+                    if (nl >= num_nl) break;
                     const int n_tile = n_cta_base + nl * 32;
                     #pragma unroll
                     for (int ms = 0; ms < M_SUB; ++ms) {
@@ -2039,6 +2021,7 @@ void dspark_moe_w2_fused_combine_kernel(
             }
 
             auto issue_nl = [&](int nl_idx, uint4 wreg[BURST_ITERS]) {
+                const uint64_t w_pol = last_m ? detail::evict_first_pol() : detail::evict_last_pol();
                 const int n_tile = n_cta_base + nl_idx * 32;
                 const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
                     w2_e + static_cast<size_t>(n_tile) * W2_ROW_BYTES);
@@ -2071,18 +2054,11 @@ void dspark_moe_w2_fused_combine_kernel(
             store_nl(wreg);
             __syncthreads();
 
-            uint32_t sfa[M_SUB][SFW];
+            int sfa_sr[M_SUB];
             #pragma unroll
             for (int ms = 0; ms < M_SUB; ++ms) {
-                if (ms < m_sub_act) {
-                    const int r0 = ms * 16 + g;
-                    const int row = r0 + (t & 1)*8;
-                    const int sr = row < m_valid ? row : 0;
-                    sfa[ms][0] = smSFA[sr][0]; sfa[ms][1] = smSFA[sr][1];
-                    sfa[ms][2] = smSFA[sr][2]; sfa[ms][3] = smSFA[sr][3];
-                    sfa[ms][4] = smSFA[sr][4];
-                    if constexpr (SFW == 6) sfa[ms][5] = smSFA[sr][5];
-                }
+                const int row = ms * 16 + g + (t & 1) * 8;
+                sfa_sr[ms] = row < m_valid ? row : 0;
             }
 
             #pragma unroll 1
@@ -2095,8 +2071,8 @@ void dspark_moe_w2_fused_combine_kernel(
                 for (int ms = 0; ms < M_SUB; ++ms) d0[ms] = d1[ms] = d2[ms] = d3[ms] = 0.0f;
 
                 const int sf_row = nl * 32 + col_w;
-                const uint32_t sf0 = smSFB[sf_row][0], sf1 = smSFB[sf_row][1],
-                               sf2 = smSFB[sf_row][2], sf3 = smSFB[sf_row][3], sf4 = smSFB[sf_row][4];
+                const int a_lane_r = lane & 15;
+                const int a_lane_c = lane >> 4;
 
                 auto step_kb = [&](auto bid_tag, int kb, uint32_t sfb_pk, int q_idx) {
                     constexpr int bid = decltype(bid_tag)::value;
@@ -2108,7 +2084,7 @@ void dspark_moe_w2_fused_combine_kernel(
                     detail::expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
                     #pragma unroll
                     for (int ms = 0; ms < M_SUB; ++ms) {
-                        if (ms < m_sub_act) {
+                        if (ms * 16 < m_valid) {
                             const int row = ms * 16 + a_lane_r;
                             const int ar = row < m_valid ? row : 0;
                             const int ac = kb * 2 + a_lane_c;
@@ -2116,39 +2092,32 @@ void dspark_moe_w2_fused_combine_kernel(
                             detail::ldmatrix_x4(a0, a1, a2, a3, &smA[ar][ac ^ (ar & 7)]);
                             detail::mma_m16n8k32_e4m3_e2m1_bid<bid>(
                                 d0[ms], d1[ms], d2[ms], d3[ms],
-                                a0, a1, a2, a3, b0, b1, sfa[ms][q_idx], sfb_pk);
+                                a0, a1, a2, a3, b0, b1, smSFA[sfa_sr[ms]][q_idx], sfb_pk);
                         }
                     }
                 };
 
-                step_kb(std::integral_constant<int, 0>{},  0, sf0, 0);
-                step_kb(std::integral_constant<int, 1>{},  1, sf0, 0);
-                step_kb(std::integral_constant<int, 2>{},  2, sf0, 0);
-                step_kb(std::integral_constant<int, 3>{},  3, sf0, 0);
-                step_kb(std::integral_constant<int, 0>{},  4, sf1, 1);
-                step_kb(std::integral_constant<int, 1>{},  5, sf1, 1);
-                step_kb(std::integral_constant<int, 2>{},  6, sf1, 1);
-                step_kb(std::integral_constant<int, 3>{},  7, sf1, 1);
-                step_kb(std::integral_constant<int, 0>{},  8, sf2, 2);
-                step_kb(std::integral_constant<int, 1>{},  9, sf2, 2);
-                step_kb(std::integral_constant<int, 2>{}, 10, sf2, 2);
-                step_kb(std::integral_constant<int, 3>{}, 11, sf2, 2);
-                step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
-                step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
-                step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
-                step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t sfq = smSFB[sf_row][q];
+                    step_kb(std::integral_constant<int, 0>{}, q * 4 + 0, sfq, q);
+                    step_kb(std::integral_constant<int, 1>{}, q * 4 + 1, sfq, q);
+                    step_kb(std::integral_constant<int, 2>{}, q * 4 + 2, sfq, q);
+                    step_kb(std::integral_constant<int, 3>{}, q * 4 + 3, sfq, q);
+                }
                 if constexpr (K_BLKS >= 18) {
+                    const uint32_t sf4 = smSFB[sf_row][4];
                     step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
                     step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
-                }
-                if constexpr (K_BLKS == 24) {
-                    const uint32_t sf5 = smSFB[sf_row][5];
-                    step_kb(std::integral_constant<int, 2>{}, 18, sf4, 4);
-                    step_kb(std::integral_constant<int, 3>{}, 19, sf4, 4);
-                    step_kb(std::integral_constant<int, 0>{}, 20, sf5, 5);
-                    step_kb(std::integral_constant<int, 1>{}, 21, sf5, 5);
-                    step_kb(std::integral_constant<int, 2>{}, 22, sf5, 5);
-                    step_kb(std::integral_constant<int, 3>{}, 23, sf5, 5);
+                    if constexpr (K_BLKS == 24) {
+                        step_kb(std::integral_constant<int, 2>{}, 18, sf4, 4);
+                        step_kb(std::integral_constant<int, 3>{}, 19, sf4, 4);
+                        const uint32_t sf5 = smSFB[sf_row][5];
+                        step_kb(std::integral_constant<int, 0>{}, 20, sf5, 5);
+                        step_kb(std::integral_constant<int, 1>{}, 21, sf5, 5);
+                        step_kb(std::integral_constant<int, 2>{}, 22, sf5, 5);
+                        step_kb(std::integral_constant<int, 3>{}, 23, sf5, 5);
+                    }
                 }
 
                 if (nl == 0) {
@@ -2168,6 +2137,11 @@ void dspark_moe_w2_fused_combine_kernel(
                     }
                 }
 
+                const int local_c0 = warp_id * 8 + t * 2;
+                const int ep_r     = tid >> 3;
+                const int ep_sub   = tid & 7;
+                const uint64_t el  = detail::evict_last_pol();
+                float* const eff_out = DIRECT_MR ? sm_dmr_tx : moe_out;
                 #pragma unroll
                 for (int ms = 0; ms < M_SUB; ++ms) {
                     const int r_cnt = min(16, max(0, m_valid - ms * 16));

@@ -430,6 +430,7 @@ def evaluate_cluster_parity(
     world_size: Optional[int] = None,
     require_cublaslt: bool = False,
     extra_warnings: Sequence[str] = (),
+    chain2: bool = False,
 ) -> ParityResult:
     """Compare probe reports across all ranks and return hard errors + informational warnings."""
     errors: List[str] = []
@@ -439,6 +440,8 @@ def evaluate_cluster_parity(
         return ParityResult(ok=False, errors=["no nodes provided"], warnings=warnings)
 
     ws = world_size if world_size is not None else len(reports)
+    if chain2 and (ws != 3 or len(set(expected_verbs)) != 4 or len(expected_verbs) != 4):
+        return ParityResult(ok=False, errors=["TP3 chain requires three ranks and four distinct devices"], warnings=warnings)
     ordered = sorted(reports, key=lambda r: r.rank)
 
     reachable: List[NodeReport] = []
@@ -577,9 +580,18 @@ def evaluate_cluster_parity(
         if not devs_to_check and ws > 1:
             errors.append("no InfiniBand/RoCE HCA devices detected on any node")
 
-        for dev in devs_to_check:
+        for i, device in enumerate(devs_to_check):
             present: List[Tuple[NodeReport, List[IbPortInfo]]] = []
+            label = device
             for rep in reachable:
+                dev = device
+                if chain2:
+                    # The next port on the left connects to the previous port on the right.
+                    left, rail = divmod(i, 2)
+                    if rep.rank not in (left, left + 1):
+                        continue
+                    dev = exp_devs[rail if rep.rank == left else rail + 2]
+                    label = f"{exp_devs[rail]} <-> {exp_devs[rail + 2]}"
                 ports = node_devs[rep.rank].get(dev, [])
                 if not ports:
                     errors.append(f"{_rank_tag(rep)}: RDMA device '{dev}' not found")
@@ -605,16 +617,16 @@ def evaluate_cluster_parity(
                     bid = ports[0].board_id
                     if fw != ref_fw:
                         errors.append(
-                            f"RDMA firmware mismatch on '{dev}': {_rank_tag(ref_r)}={ref_fw} vs {_rank_tag(rep)}={fw}"
+                            f"RDMA firmware mismatch on '{label}': {_rank_tag(ref_r)}={ref_fw} vs {_rank_tag(rep)}={fw}"
                         )
                     if bid != ref_bid:
                         errors.append(
-                            f"RDMA board_id mismatch on '{dev}': {_rank_tag(ref_r)}={ref_bid} vs {_rank_tag(rep)}={bid}"
+                            f"RDMA board_id mismatch on '{label}': {_rank_tag(ref_r)}={ref_bid} vs {_rank_tag(rep)}={bid}"
                         )
                     active_rates = sorted({p.rate for p in ports if p.is_active})
                     if ref_active_rates and active_rates and active_rates != ref_active_rates:
                         errors.append(
-                            f"RDMA link rate mismatch on '{dev}': "
+                            f"RDMA link rate mismatch on '{label}': "
                             f"{_rank_tag(ref_r)}={','.join(ref_active_rates)} vs "
                             f"{_rank_tag(rep)}={','.join(active_rates)}"
                         )
@@ -705,6 +717,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--print-probe", action="store_true", help="Print the read-only remote probe script and exit.")
     ap.add_argument("--world-size", type=int, default=0, help="Configured world size (1..4).")
     ap.add_argument("--verbs", default="", help="Comma-separated DS41_VERBS device[:gid] list.")
+    ap.add_argument("--chain2", action="store_true", help="Check only cabled ports on the open TP3 chain.")
     ap.add_argument(
         "--ring4",
         action="store_true",
@@ -755,6 +768,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         world_size=ws,
         require_cublaslt=args.require_cublaslt,
         extra_warnings=extra_warnings,
+        chain2=args.chain2,
     )
     out = format_report(reports, result, expected_verbs=exp_verbs)
     stream = sys.stdout if result.ok else sys.stderr

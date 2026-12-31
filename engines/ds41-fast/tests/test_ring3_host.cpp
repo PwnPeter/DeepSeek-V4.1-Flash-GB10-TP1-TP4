@@ -87,24 +87,32 @@ void check_rsag(Cluster3& c, size_t n, uint64_t seed) {
     });
 }
 
-// Each rank owns `third` elements; its slice of rank q's input starts at q * third.
-void check_prefill_rs(Cluster3& c, size_t third, uint64_t seed) {
+// The last rank can own fewer live rows. The wire stride still includes the padding.
+void check_prefill_rs(Cluster3& c, size_t third, uint64_t seed, size_t pad = 0) {
+    const size_t valid = 3 * third - pad;
     on_ranks([&](int r) {
         const Held held = run_op(c, r, GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, third, 4, [&](uint8_t* tx) {
             for (int k = 0; k < 2; ++k) {
                 const size_t base = size_t(ring_peer_rank(r, k, 3)) * third;
                 for (size_t i = 0; i < third; ++i) {
-                    reinterpret_cast<float*>(tx)[size_t(k) * third + i] = value(seed, r, base + i);
+                    reinterpret_cast<float*>(tx)[size_t(k) * third + i] = base + i < valid ? value(seed, r, base + i) : 0.f;
                 }
             }
         });
         const size_t base = size_t(r) * third;
+        for (int k = 0; k < 2; ++k) {
+            const int src = ring_peer_rank(r, k, 3);
+            const auto* rx = reinterpret_cast<const float*>(held.slot.rx_buf[k]);
+            for (size_t i = 0; i < third; ++i)
+                CHECK(bits(rx[i]) == bits(base + i < valid ? value(seed, src, base + i) : 0.f),
+                      "prefill slice %d -> %d index %zu", src, r, i);
+        }
         std::vector<float> own(third);
-        for (size_t i = 0; i < third; ++i) own[i] = value(seed, r, base + i);
+        for (size_t i = 0; i < third; ++i) own[i] = base + i < valid ? value(seed, r, base + i) : 0.f;
         std::vector<uint16_t> out(third);
         ring_host_reduce_rs_f32_to_bf16(held.slot, r, own.data(), out.data(), third);
         for (size_t i = 0; i < third; ++i) {
-            CHECK(out[i] == float_to_bf16_rn(ref_sum(seed, base + i)), "rs rank %d third %zu i %zu", r, third, i);
+            CHECK(out[i] == float_to_bf16_rn(base + i < valid ? ref_sum(seed, base + i) : 0.f), "rs rank %d third %zu i %zu", r, third, i);
         }
     });
 }
@@ -125,19 +133,22 @@ void check_allgather(Cluster3& c, GpuDirectRingOp op, size_t elems, uint32_t dty
     });
 }
 
-void check_alltoall(Cluster3& c, size_t rows, uint32_t row_bytes, uint64_t seed) {
+void check_alltoall(Cluster3& c, size_t rows, uint32_t row_bytes, uint64_t seed, size_t pad = 0) {
     const size_t bytes = rows * row_bytes;
+    const auto input = [&](int src, int dst, size_t i) {
+        return dst == 2 && i >= bytes - pad * row_bytes ? 0 : byte_value(seed, src, dst, i);
+    };
     on_ranks([&](int r) {
         const Held held = run_op(c, r, GpuDirectRingOp::ALLTOALL_FP8_1HOP, rows, row_bytes, [&](uint8_t* tx) {
             for (int d = 0; d < 3; ++d) {
-                for (size_t i = 0; i < bytes; ++i) tx[size_t(d) * bytes + i] = byte_value(seed, r, d, i);
+                for (size_t i = 0; i < bytes; ++i) tx[size_t(d) * bytes + i] = input(r, d, i);
             }
         });
         std::vector<uint8_t> out(3 * bytes);
         ring_host_unpack_alltoall_bytes(held.slot, r, out.data(), bytes);
         for (int p = 0; p < 3; ++p) {
             for (size_t i = 0; i < bytes; ++i) {
-                CHECK(out[size_t(p) * bytes + i] == byte_value(seed, p, r, i), "a2a rank %d from %d i %zu", r, p, i);
+                CHECK(out[size_t(p) * bytes + i] == input(p, r, i), "a2a rank %d from %d i %zu", r, p, i);
             }
         }
     });
@@ -405,7 +416,8 @@ void test_all_ops(bool direct, bool chain2 = false) {
         if (chain2 && direct) c.direct_fabric.start_async(103);
         uint64_t seed = 1;
         for (size_t n : {size_t(1), size_t(2), size_t(5), size_t(11), size_t(12), size_t(191), size_t(192), size_t(255), size_t(5120),
-                         size_t(2 * 5120), size_t(5 * 5120), size_t(6 * 5120), size_t(16 * 5120 + 3), size_t(48 * 5120)}) {
+                         size_t(5123), size_t(18310), size_t(36611), size_t(2 * 5120), size_t(5 * 5120), size_t(6 * 5120),
+                         size_t(16 * 5120 + 3), size_t(48 * 5120)}) {
             check_allreduce_f32(c, n, seed++);
             check_allreduce_bf16(c, n, seed++);
             check_rsag(c, n, seed++);
@@ -425,6 +437,8 @@ void test_all_ops(bool direct, bool chain2 = false) {
         check_allgather(c, GpuDirectRingOp::ALLGATHER_FP8_1HOP, 19, 5280, seed++);
         check_alltoall(c, 1, 2112, seed++);
         check_alltoall(c, 200, 2112, seed++);
+        check_alltoall(c, 5462, 64, seed++, 2);
+        check_prefill_rs(c, 5462 * 32, seed++, 2 * 32);
         for (int r = 0; r < 3; ++r) {
             CHECK(c.ctrl(r)->fault == 0u, "fault rank %d", r);
             if (chain2 && !direct) {
@@ -436,6 +450,17 @@ void test_all_ops(bool direct, bool chain2 = false) {
         if (!direct) CHECK(c.direct_fabric.payload_bytes == 0u, "two-sided run used Direct-MR");
     }
     std::printf("[PASS] test_all_ops (%s, %s)\n", chain2 ? "chain" : "triangle", direct ? "Direct-MR" : "two-sided");
+}
+
+void test_long_rsag() {
+    constexpr size_t total = 16384u * 5120u;
+    constexpr size_t chunk = kRingSlotRxBytes / sizeof(float);
+    for (bool chain : {false, true}) {
+        Cluster3 c(true, kRingSlotRxBytes, kRingSlotRxBytes, kRingSlotAuxBytes, 0, 65536, false, 3, false, chain);
+        for (size_t off = 0; off < total; off += chunk) check_rsag(c, std::min(chunk, total - off), off + 1);
+        CHECK(!c.direct_fabric.overwrites && !c.direct_fabric.early_writes, "unsafe long prefill slot reuse");
+    }
+    std::printf("[PASS] 16384 x 5120 RSAG, chain and triangle vs canonical FP32 sum\n");
 }
 
 void test_back_to_back(bool direct) {
@@ -725,14 +750,14 @@ void meet(std::atomic<int>& here) {
 // read before the next is submitted, and only the wait for op s + 1 releases op s. Rank 2 reads nothing of the
 // query heads, so its producer releases the QKV slot. Without that release the ring has to stop at the MoE
 // all-reduce, the op that needs the QKV slot again.
-void test_qtail_layers() {
+void test_qtail_layers(bool chain) {
     const PipeOp layer[] = {{GpuDirectRingOp::ALLREDUCE_BF16_1HOP, 640 * 6, "QKV"}, // in place of the all-gather, same slot use
                             {GpuDirectRingOp::QTAIL_ROOT2_BF16, 6 * 512 * 6, "query heads"},
                             {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 5120 * 6, "attention"},
                             {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 5120 * 6, "MoE"}};
     for (const bool release : {true, false}) {
         const uint64_t ops = release ? 4 * 40 : 4;
-        Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
+        Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17, 0, 65536, false, 3, false, chain);
         std::array<uint64_t, 3> done{};
         std::atomic<int> before_last{0};
         on_ranks([&](int r) {
@@ -758,7 +783,7 @@ void test_qtail_layers() {
         if (!release) CHECK(done[0] == 3 && done[1] == 3 && done[2] == 3, "ops %d %d %d without the release", int(done[0]), int(done[1]), int(done[2]));
         CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
     }
-    std::printf("[PASS] test_qtail_layers (40 layers of four ops on three slots)\n");
+    std::printf("[PASS] test_qtail_layers (%s, 40 layers of four ops on three slots)\n", chain ? "chain" : "triangle");
 }
 
 // Prefill reduce-scatters in a row, as the W2 bands of split prefill send them: two ops in flight, and only
@@ -1332,7 +1357,8 @@ int main() {
     test_release_by_next_wait();
     test_rounds_ahead();
     test_prefill_rs_in_a_row();
-    test_qtail_layers();
+    for (bool chain : {false, true}) test_qtail_layers(chain);
+    test_long_rsag();
     test_lmhead_threshold_exchange();
     test_missing_release_times_out();
     test_cabling();

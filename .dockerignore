@@ -1,0 +1,9 @@
+.git
+assets
+engines/spark-ds41f
+engines/ds41-fast/.git
+engines/ds41-fast/build*
+engines/ds41-fast/front/target
+engines/ds41-fast/results
+*.log
+*.bundle

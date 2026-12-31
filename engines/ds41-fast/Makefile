@@ -191,12 +191,15 @@ test-host: $(BUILD)/test_tp3_moe_2wave_host $(BUILD)/test_tp3_vision_roce_host
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
+test-tp3: $(BUILD)/test_startup_sockets_host $(BUILD)/test_vision_dp_auto_host
 test-tp3: $(BUILD)/test_engram_p32k_double_buf_host $(BUILD)/test_tp3_moe_2wave_host $(BUILD)/test_tp3_vision_roce_host $(BUILD)/test_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host $(BUILD)/test_w2_prefill_host $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_tp3_chain2_host $(BUILD)/test_ring_wire_trace_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_tp3_rank2_host $(BUILD)/test_tp3_cyclic3_ced_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_ced_engram_hybrid_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_ced_tail_layers_host $(BUILD)/test_tp3_split_prefill_host $(BUILD)/test_engram_sp_dedup_host $(BUILD)/test_vision_tp_host $(BUILD)/test_vision_vit_mma_host $(BUILD)/test_vision_async_host $(BUILD)/test_l2pf_windows_host $(BUILD)/test_engram_queue_lookahead_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_staggered_c4_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_engram_draft_lanes_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_tp3_chain2_host
 	./$(BUILD)/test_tp3_moe_2wave_host
 	./$(BUILD)/test_tp3_vision_roce_host
+	./$(BUILD)/test_startup_sockets_host
+	./$(BUILD)/test_vision_dp_auto_host
 	./$(BUILD)/test_ring_wire_trace_host
 	./$(BUILD)/test_moe_w2_geom_host
 	./$(BUILD)/test_tp3_routing_host
@@ -582,6 +585,9 @@ $(BUILD)/test_cqsp64_policy_host: tests/test_cqsp64_policy_host.cpp include/ds41
 
 $(BUILD)/test_res16_adapter_host: tests/test_res16_adapter_host.cpp include/ds41_res16_adapter.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_res16_adapter_host.cpp -o $@
+
+$(BUILD)/test_w2_zero_spill_invariants_host: tests/test_w2_zero_spill_invariants_host.cpp include/ds41_res16_adapter.hpp include/ds41_moe_w2_geom.hpp include/ds41_wormhole_roce.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_w2_zero_spill_invariants_host.cpp -o $@
 
 $(BUILD)/test_ced_engram_host: tests/test_ced_engram_host.cpp $(BUILD)/gen/prefill_ctrl_async.inc include/ds41_prefill_cqsp64_enc.cuh include/ds41_tp_layout.hpp include/ds41_prefill_cyclic4_ced.cuh include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread tests/test_ced_engram_host.cpp -o $@
@@ -1481,6 +1487,7 @@ test-host: $(BUILD)/test_vision_vit_mma_host
 test-host: $(BUILD)/test_vision_async_host
 test-host: $(BUILD)/test_vision_dp_auto_host
 test-host: $(BUILD)/test_vision_roce_bcast_host
+test-host: $(BUILD)/test_w2_zero_spill_invariants_host
 test-host: $(BUILD)/test_sync_a4_a6_a7_a8_host
 test-host: $(BUILD)/test_f4_ytree_host
 test-host: $(BUILD)/test_prewarm_select_host $(BUILD)/test_engram_exact_host $(BUILD)/test_pbc_expert_tree_host $(BUILD)/test_iso_c64_host
@@ -1622,6 +1629,7 @@ HOST_TESTS += ./$(BUILD)/test_propcal_qmix_host
 HOST_TESTS += ./$(BUILD)/test_moe_tma_policy_host
 HOST_TESTS += ./$(BUILD)/test_cqsp64_policy_host
 HOST_TESTS += ./$(BUILD)/test_res16_adapter_host
+HOST_TESTS += ./$(BUILD)/test_w2_zero_spill_invariants_host
 HOST_TESTS += ./$(BUILD)/test_ced_engram_host
 HOST_TESTS += ./$(BUILD)/test_c16_cliff_host
 HOST_TESTS += ./$(BUILD)/test_dspark_diet_host

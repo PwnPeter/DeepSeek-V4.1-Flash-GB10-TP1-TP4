@@ -273,7 +273,7 @@ DS41_TP_HD constexpr int sp_half_align(int world) noexcept { return world == 3 ?
 // --- Peers -------------------------------------------------------------------
 // TP4: 1-factorization of K4, peer = rank ^ (k + 1).
 // TP3: k = 0 is the next rank (cable on port 0), k = 1 the previous rank (port 1).
-//      A switchless 3-node ring is K3, so both peers are one hop away.
+//      TP3 uses the same cyclic peer order on a triangle and on an open chain with a rank-1 relay.
 DS41_TP_HD constexpr int num_peers(int world) noexcept {
     return (world >= 1 && world <= kMaxWorld) ? world - 1 : 0;
 }
@@ -307,12 +307,11 @@ DS41_TP_HD constexpr float canonical_sum(float r0, float r1, float r2, float r3,
 }
 
 // --- Engine readiness --------------------------------------------------------
-// world_size 3 is experimental: the engine refuses it unless the operator opts in with
-// DS41_ENABLE_TP3=1 on every rank. What runs with three ranks is in ds41_tp_policy.hpp.
+// Explicitly choosing the open chain also opts into TP3. An explicit DS41_ENABLE_TP3 takes precedence.
 inline constexpr const char* kEnableTp3Env = "DS41_ENABLE_TP3";
 
-// Only the exact value "1" opts in. Anything else, including unset, keeps the refusal.
-constexpr bool parse_enable_tp3(const char* value) noexcept {
+constexpr bool parse_enable_tp3(const char* value, const char* chain2 = nullptr) noexcept {
+    if (!value) value = chain2;
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 constexpr bool runtime_supports_world(int world, bool tp3_opt_in = false) noexcept {

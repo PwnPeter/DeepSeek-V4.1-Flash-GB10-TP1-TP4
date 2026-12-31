@@ -25,6 +25,8 @@ pub const DS41_CAP_PER_REQ_GLP: u64 = 1u64 << 11;
 pub const DS41_CAP_TOKEN_FILTER: u64 = 1u64 << 13;
 /// Idle-cluster multi-image Vision DP coexists with `DS41_CAP_VISION_ASYNC`.
 pub const DS41_CAP_VISION_DP_AUTO: u64 = 1u64 << 14;
+pub const DS41_CAP_TP3_CHAIN2: u64 = 1u64 << 15;
+pub const DS41_CAP_TP3_CHAIN2_VISION_ROCE: u64 = 1u64 << 16;
 pub const DS41_REQ_FLAG_GLP_DISABLE: u8 = 1u8 << 0;
 pub const DS41_REQ_FLAG_GLP_ENABLE: u8 = 1u8 << 1;
 #[allow(dead_code)]

@@ -705,8 +705,7 @@ inline uint64_t fold_ring4_vision_roce_startup_agreement(
     return h;
 }
 
-// DS41_TP3_VISION_ROCE: the same broadcast with three ranks, one hop to ranks 1 and 2. Off leaves the digest
-// unchanged.
+// Fold the agreed TP3 broadcast. The handshake covers the topology (direct or relayed through rank 1).
 inline uint64_t fold_tp3_vision_roce_startup_agreement(
     uint64_t binary_digest_u64,
     bool effective

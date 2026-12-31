@@ -1,4 +1,5 @@
 // Only 0-1 and 1-2 exist. Each check derives the expected values from the original rank inputs.
+#include "ds41_engram_hot_cache.hpp"
 #include "ds41_mesh3.hpp"
 #include "ds41_tp3_moe_2wave.hpp"
 #include "ring3_fabric.hpp"
@@ -33,6 +34,8 @@ void test_allocator() {
     cfg.slot_tx_bytes = cfg.slot_rx_bytes = cfg.slot_aux_bytes = 4096;
     CHECK(slab.allocate_ring_slab(cfg), "open chain");
     const size_t bytes = slab.slab_bytes();
+    CHECK(bytes == ring_slab_bytes(3, 4096, 4096, 4096, true), "chain sizing must include relay buffers");
+    for (int w : {1, 2, 4}) CHECK(!ring_slab_bytes(w, 4096, 4096, 4096, true), "chain estimate for world %d", w);
     const uint64_t checksum = slab.layout_checksum();
     cfg.tp3_chain2 = false;
     CHECK(slab.allocate_ring_slab(cfg) && slab.layout_checksum() != checksum &&
@@ -53,6 +56,9 @@ void test_topology() {
     for (const char* bad : {"on", "01", "2", "1 "})
         CHECK(!ring3_parse_chain2(bad, enabled, err) && !err.empty(), "accepted '%s'", bad);
     CHECK(ring3_parse_chain2("1", enabled, err) && enabled, "opt-in");
+    CHECK(ds41::tp::parse_enable_tp3(nullptr, "1") && ds41::tp::parse_enable_tp3("1", "1"), "chain opts in");
+    CHECK(!ds41::tp::parse_enable_tp3("0", "1") && !ds41::tp::parse_enable_tp3(nullptr, "01") &&
+          !ds41::tp::parse_enable_tp3(nullptr, "0"), "explicit refusal or invalid topology");
     Ring3Cabling cab;
     CHECK(!ring3_parse_verbs(nullptr, true, true, cab, err), "switched chain");
     CHECK(!ring3_parse_verbs("a:3,b:3", false, true, cab, err), "missing cable");
@@ -79,32 +85,47 @@ void test_topology() {
 
 constexpr auto serial = [](size_t n, auto body) { body(0, n); };
 
-void test_sparse(Chain3Links<Link> links) {
+void test_sparse(Chain3Links<Link> links, size_t entry_bytes) {
     constexpr size_t counts[3][3] = {{0, 0, 23}, {9, 0, 2}, {13, 5, 0}};
     const int r = links.rank;
     uint32_t seq = UINT32_MAX;
     std::vector<uint8_t> lists[3];
-    for (int d = 0; d < 3; ++d)
-        for (size_t i = 0; i < counts[r][d]; ++i) lists[d].push_back(uint8_t(64 * r + i));
-    const auto to = [&](int d) { return Ring3Entries{lists[d].data(), lists[d].size()}; };
+    for (int d = 0; d < 3; ++d) {
+        for (size_t i = 0; i < counts[r][d]; ++i) {
+            lists[d].push_back(uint8_t(64 * r + i));
+            for (size_t j = 1; j < entry_bytes; ++j) lists[d].push_back(byte_value(i, r, d, j));
+        }
+    }
+    const auto to = [&](int d) { return Ring3Entries{lists[d].data(), lists[d].size() / entry_bytes}; };
     size_t seen[3]{}, total = 0;
     const auto take = [&](const uint8_t* src, size_t n) {
         for (size_t i = 0; i < n; ++i) {
-            const int s = src[i] / 64;
-            CHECK(s < 3 && seen[s] < counts[s][r] && src[i] % 64 == seen[s], "sparse rank %d", r);
+            const auto* row = src + i * entry_bytes;
+            const int s = row[0] / 64;
+            CHECK(s < 3 && seen[s] < counts[s][r] && row[0] % 64 == seen[s], "sparse rank %d", r);
+            for (size_t j = 1; j < entry_bytes; ++j)
+                CHECK(row[j] == byte_value(seen[s], s, r, j), "sparse data %d -> %d byte %zu", s, r, j);
             ++seen[s];
         }
         return true;
     };
     const auto exchange = [&](size_t limit) {
-        return chain3_host_exchange_entries(links, to((r + 1) % 3), to((r + 2) % 3), 1, limit, 7, seq, serial, take, &total);
+        return chain3_host_exchange_entries(links, to((r + 1) % 3), to((r + 2) % 3), entry_bytes,
+                                            limit, 7 * entry_bytes, seq, serial, take, &total);
     };
     CHECK(exchange(23) && seq == 9, "four chunks plus lengths, two rounds each");
     for (int s = 0; s < 3; ++s) CHECK(seen[s] == counts[s][r], "sparse %d -> %d", s, r);
     CHECK(total == seen[0] + seen[1] + seen[2], "entry count");
     CHECK(!exchange(22) && total == 0 && seq == 11, "reject oversized list before payload");
+    // Each destination has a different number of rows in a split prefill.
+    constexpr size_t limits[3] = {13, 9, 23};
+    std::fill_n(seen, 3, 0);
+    CHECK(exchange(limits[r]) && seq == 21, "valid uneven destination limits on rank %d", r);
+    for (int s = 0; s < 3; ++s) CHECK(seen[s] == counts[s][r], "uneven sparse %d -> %d", s, r);
+    CHECK(total == seen[0] + seen[1] + seen[2], "uneven entry count");
+    CHECK(!exchange(limits[r] - (r == 0)) && total == 0 && seq == 23, "all ranks must reject 2 -> 0");
     for (auto& list : lists) list.clear();
-    CHECK(exchange(0) && total == 0 && seq == 13, "all empty");
+    CHECK(exchange(0) && total == 0 && seq == 25, "all empty");
 }
 
 void test_host_collectives() {
@@ -154,11 +175,47 @@ void test_host_collectives() {
         CHECK(c[0].token_id == ds41::tp::vocab_range(2, 3).begin() && c[1].token_id == 0, "winner and tie");
         CHECK(c[2].score == ds41::numeric_guard::fault_score() && c[3].score == ds41::numeric_guard::fault_score(),
               "invalid token or NaN lost in transit");
-        test_sparse(links);
+        test_sparse(links, 1);
         mem.fail_after = mem.syncs;
         CHECK(!chain3_chunked_allgather(links, in, out, n, 32, 200, mem), "failed copy");
     });
+    on_ranks([&](int r) {
+        std::unique_ptr<Link> next, prev;
+        if (r < 2) next = std::make_unique<Link>(df, pf, r, r + 1, 4096);
+        if (r > 0) prev = std::make_unique<Link>(df, pf, r, r - 1, 4096);
+        test_sparse({r, next.get(), prev.get()}, ds41::engram::kSparseA2aEntryBytes);
+    });
     std::puts("[PASS] chunked host collectives, sparse traffic, argmax and copy failures");
+}
+
+void test_unequal_transfers() {
+    // Two-sided transfers have independent logical lengths within a common padded round.
+    constexpr size_t lengths[3][3] = {{0, 0, 24577}, {128, 0, 13}, {511, 4096, 0}};
+    Cluster3 c(false, 65536, 65536, 0, 0, 65536, false, 3, false, true);
+    on_ranks([&](int r) {
+        RingPeerTransfer x[2]{};
+        std::vector<uint8_t> tx[2], rx[2];
+        for (int k = 0; k < 2; ++k) {
+            const int p = ring_peer_rank(r, k, 3);
+            for (size_t i = 0; i < lengths[r][p]; ++i) tx[k].push_back(byte_value(7, r, p, i));
+            rx[k].assign(lengths[p][r] + 1, 0xa5);
+            x[k].peer_rank = p;
+            x[k].tx_ptr = tx[k].data();
+            x[k].tx_bytes = lengths[r][p];
+            x[k].rx_ptr = rx[k].data();
+            x[k].rx_bytes = lengths[p][r];
+            x[k].wire_bytes = 24577;
+            x[k].seq = 1;
+        }
+        CHECK(c.mesh[r].exchange_round(x, 2), "unequal round %d", r);
+        for (int k = 0; k < 2; ++k) {
+            const int p = x[k].peer_rank;
+            CHECK(rx[k].back() == 0xa5, "padding copied to rank %d", r);
+            for (size_t i = 0; i < lengths[p][r]; ++i)
+                CHECK(rx[k][i] == byte_value(7, p, r, i), "unequal %d -> %d index %zu", p, r, i);
+        }
+    });
+    std::puts("[PASS] six unequal transfer lengths, including an empty slice and guarded tails");
 }
 
 void test_two_waves() {
@@ -198,6 +255,7 @@ int main() {
     test_allocator();
     test_topology();
     test_host_collectives();
+    test_unequal_transfers();
     test_two_waves();
     std::puts("[ALL PASS] test_tp3_chain2_host");
 }

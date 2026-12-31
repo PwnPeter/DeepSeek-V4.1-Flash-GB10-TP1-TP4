@@ -6,15 +6,15 @@
 //
 // Replaces the Rank-0 GPU -> D2H -> CPU TCP -> Worker H2D bounce for VL chunk
 // BF16 embeddings (`[num_rows, 5120] BF16`) with Direct-MR registered-buffer
-// 1-hop RoCE broadcast (`GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP`) while
+// RoCE broadcast (`GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP`) while
 // keeping `positions` and monotonic `vision_chunk_seq` on the existing TCP
 // control FIFO so CMD_VISION_CHUNK / CMD_FORWARD ordering is 100% preserved.
 //
 // Opt-in via `DS41_VISION_ROCE_BCAST=1` (default `0` for clean A/B). A switchless 4-ring has its own
 // switch, `DS41_RING4_VISION_ROCE=1` (default `1` on ring4; set `0` for TCP): there the bytes go around
 // the ring in both directions (`kRingFlagRing4Split`). Without it a ring keeps TCP, also when DS41_VISION_ROCE_BCAST=1.
-// Three ranks (TP=3) have DS41_TP3_VISION_ROCE (default `1`; set `0` for TCP): rank 0 writes the bytes straight to ranks 1 and
-// 2, one hop each. Two ranks have DS41_TP2_VISION_ROCE (the same default) for the same path to rank 1. The switches above do
+// DS41_TP3_VISION_ROCE (default `1`; set `0` for TCP) sends to both workers directly, or via rank 1 on an open chain.
+// Two ranks have DS41_TP2_VISION_ROCE (the same default) for the path to rank 1. The switches above do
 // nothing with two or three ranks, and these two do nothing with four.
 // Transport state separates availability from health:
 //   - Disabled / Unavailable / Over chunk budget -> Legacy TCP fallback

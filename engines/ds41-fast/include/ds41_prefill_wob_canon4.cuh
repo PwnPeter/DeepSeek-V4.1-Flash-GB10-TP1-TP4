@@ -193,8 +193,6 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
     const int k_blocks_slice = K_slice >> 5;
     const int w_k_blocks = w_cols_stride >> 5;
 
-    const uint64_t el = wc4_evict_last_pol();
-
     // Exact 49,944 B SMEM <= 50,176 B -> GUARANTEED TRUE 2 CTAs/SM!
     __shared__ __align__(16) union {
         struct {
@@ -205,11 +203,6 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
     } sm;
     __shared__ __align__(16) uint16_t smSFA[STAGES][M_TILE];  // 768 B
     __shared__ __align__(16) uint16_t smSFB[STAGES][N_BLKS];  //  24 B
-
-    const int r0 = tid >> 2, c0 = tid & 3, sw0 = c0 ^ ((r0 >> 1) & 3);
-    const int r1 = (tid + 256) >> 2, c1 = (tid + 256) & 3, sw1 = c1 ^ ((r1 >> 1) & 3);
-    const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
-    const int b_lane_r = ((lane >> 4) * 8) + (lane & 7), b_lane_c = (lane >> 3) & 1;
 
     constexpr size_t kSlot1F2Off = kPersistSlotFloats >> 1;
     constexpr int GROUP_M = 8;
@@ -224,18 +217,13 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
         const int m_cta = (first_m + (rem % cur_gm)) * M_TILE;
         const int n_cta = (rem / cur_gm) * N_TILE;
 
-        const int gm0 = m_cta + r0, gm1 = m_cta + r1;
-        const int gn0 = n_cta + r0, gn1 = n_cta + r1;
-
         float d0[4][4], d1[4][4], d2[4][4], d3[4][4];
 
         #pragma unroll 1
         for (int slice_r = 0; slice_r < W; ++slice_r) {
             const int k_steps_slice = (W != 3) ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
             const uint8_t* A_sl = A_fp8 + static_cast<size_t>(slice_r) * a_rank_stride;
-            const uint8_t* AS_sl = A_scale + static_cast<size_t>(slice_r) * a_sc_rank_stride;
             const uint8_t* W_sl = W_fp8 + slice_r * K_slice;
-            const uint8_t* WS_sl = W_scale + slice_r * k_blocks_slice;
 
             #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
@@ -244,39 +232,48 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
                     d0[mi][ni] = d1[mi][ni] = d2[mi][ni] = d3[mi][ni] = 0.0f;
 
             auto issue_step = [&](int st, int ks) {
+                const uint64_t el = wc4_evict_last_pol();
+                const int r0 = tid >> 2, c0 = tid & 3, sw0 = c0 ^ ((r0 >> 1) & 3);
+                const int r1 = r0 + 64, sw1 = c0 ^ ((r1 >> 1) & 3);
+                const int gm0 = m_cta + r0, gm1 = m_cta + r1;
+                const int gn0 = n_cta + r0, gn1 = n_cta + r1;
                 const int k_in = ks * K_STEP;
                 const int kb_in = ks * 2;
                 if (gm0 < M) wc4_cp_async_16b_pol(&sm.p.smA[st][r0][sw0],
                     A_sl + static_cast<size_t>(gm0) * static_cast<size_t>(a_row_stride) + k_in + c0 * 16, el);
                 else         sm.p.smA[st][r0][sw0] = make_uint4(0u, 0u, 0u, 0u);
                 if (gm1 < M) wc4_cp_async_16b_pol(&sm.p.smA[st][r1][sw1],
-                    A_sl + static_cast<size_t>(gm1) * static_cast<size_t>(a_row_stride) + k_in + c1 * 16, el);
+                    A_sl + static_cast<size_t>(gm1) * static_cast<size_t>(a_row_stride) + k_in + c0 * 16, el);
                 else         sm.p.smA[st][r1][sw1] = make_uint4(0u, 0u, 0u, 0u);
                 if (gn0 < N) wc4_cp_async_16b_pol(&sm.p.smB[st][r0][sw0],
                     W_sl + static_cast<size_t>(gn0) * static_cast<size_t>(w_cols_stride) + k_in + c0 * 16, el);
                 else         sm.p.smB[st][r0][sw0] = make_uint4(0u, 0u, 0u, 0u);
                 if (gn1 < N) wc4_cp_async_16b_pol(&sm.p.smB[st][r1][sw1],
-                    W_sl + static_cast<size_t>(gn1) * static_cast<size_t>(w_cols_stride) + k_in + c1 * 16, el);
+                    W_sl + static_cast<size_t>(gn1) * static_cast<size_t>(w_cols_stride) + k_in + c0 * 16, el);
                 else         sm.p.smB[st][r1][sw1] = make_uint4(0u, 0u, 0u, 0u);
                 wc4_cp_async_commit();
 
                 if (tid < M_TILE) {
                     const int gm = m_cta + tid;
+                    const uint8_t* AS_sl = A_scale + static_cast<size_t>(slice_r) * a_sc_rank_stride;
                     smSFA[st][tid] = (gm < M)
                         ? __ldg(reinterpret_cast<const uint16_t*>(AS_sl + static_cast<size_t>(gm) * static_cast<size_t>(a_sc_row_stride) + kb_in))
                         : static_cast<uint16_t>(0x7F7Fu);
                 } else if (tid < M_TILE + N_BLKS) {
                     const int b_idx = tid - M_TILE;
                     const int gn = n_cta + b_idx * 32;
+                    const uint8_t* WS_sl = W_scale + slice_r * k_blocks_slice;
                     smSFB[st][b_idx] = (gn < N)
                         ? __ldg(reinterpret_cast<const uint16_t*>(WS_sl + static_cast<size_t>(gn >> 5) * static_cast<size_t>(w_k_blocks) + kb_in))
                         : static_cast<uint16_t>(0x7F7Fu);
                 }
             };
 
-            auto compute_kb = [&](auto st_tag, auto kb_tag, const uint32_t* sfa_pk, uint32_t sfb_pk) {
+            auto compute_kb = [&](auto st_tag, auto kb_tag, uint32_t sfb_pk) {
                 constexpr int ST = decltype(st_tag)::value;
                 constexpr int kb_in = decltype(kb_tag)::value;
+                const int a_lane_r = lane & 15, a_lane_c = lane >> 4;
+                const int b_lane_r = ((lane >> 4) * 8) + (lane & 7), b_lane_c = (lane >> 3) & 1;
                 uint32_t b0_0, b1_0, b0_1, b1_1, nb0_0, nb1_0, nb0_1, nb1_1;
                 {
                     const int br = wn + b_lane_r;
@@ -288,41 +285,26 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
                     const int bc = kb_in * 2 + b_lane_c;
                     wc4_ldmatrix_x4(nb0_0, nb1_0, nb0_1, nb1_1, &sm.p.smB[ST][br][bc ^ ((br >> 1) & 3)]);
                 }
-                uint32_t a0, a1, a2, a3;
-                {
-                    const int ar = wm + a_lane_r;
-                    const int ac = kb_in * 2 + a_lane_c;
-                    wc4_ldmatrix_x4(a0, a1, a2, a3, &sm.p.smA[ST][ar][ac ^ ((ar >> 1) & 3)]);
-                }
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
-                    uint32_t na0, na1, na2, na3;
-                    if (mi + 1 < 4) {
-                        const int nar = wm + (mi + 1) * 16 + a_lane_r;
-                        const int nac = kb_in * 2 + a_lane_c;
-                        wc4_ldmatrix_x4(na0, na1, na2, na3, &sm.p.smA[ST][nar][nac ^ ((nar >> 1) & 3)]);
-                    }
-                    wc4_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[mi][0], d1[mi][0], d2[mi][0], d3[mi][0], a0, a1, a2, a3, b0_0, b1_0, sfa_pk[mi], sfb_pk);
-                    wc4_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[mi][1], d1[mi][1], d2[mi][1], d3[mi][1], a0, a1, a2, a3, b0_1, b1_1, sfa_pk[mi], sfb_pk);
-                    wc4_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[mi][2], d1[mi][2], d2[mi][2], d3[mi][2], a0, a1, a2, a3, nb0_0, nb1_0, sfa_pk[mi], sfb_pk);
-                    wc4_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[mi][3], d1[mi][3], d2[mi][3], d3[mi][3], a0, a1, a2, a3, nb0_1, nb1_1, sfa_pk[mi], sfb_pk);
-                    if (mi + 1 < 4) {
-                        a0 = na0; a1 = na1; a2 = na2; a3 = na3;
-                    }
+                    uint32_t a0, a1, a2, a3;
+                    const int ar = wm + mi * 16 + a_lane_r;
+                    const int ac = kb_in * 2 + a_lane_c;
+                    wc4_ldmatrix_x4(a0, a1, a2, a3, &sm.p.smA[ST][ar][ac ^ ((ar >> 1) & 3)]);
+                    const int r0_s = wm + mi * 16 + g;
+                    const uint32_t sfa_m = static_cast<uint32_t>(smSFA[ST][(t & 1) ? (r0_s + 8) : r0_s]);
+                    wc4_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[mi][0], d1[mi][0], d2[mi][0], d3[mi][0], a0, a1, a2, a3, b0_0, b1_0, sfa_m, sfb_pk);
+                    wc4_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[mi][1], d1[mi][1], d2[mi][1], d3[mi][1], a0, a1, a2, a3, b0_1, b1_1, sfa_m, sfb_pk);
+                    wc4_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[mi][2], d1[mi][2], d2[mi][2], d3[mi][2], a0, a1, a2, a3, nb0_0, nb1_0, sfa_m, sfb_pk);
+                    wc4_mma_m16n8k32_e4m3_e4m3_bid<kb_in>(d0[mi][3], d1[mi][3], d2[mi][3], d3[mi][3], a0, a1, a2, a3, nb0_1, nb1_1, sfa_m, sfb_pk);
                 }
             };
 
             auto compute_stage = [&](auto st_tag) {
                 constexpr int ST = decltype(st_tag)::value;
-                uint32_t sfa_pk[4];
-                #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
-                    const int r0_s = wm + mi * 16 + g;
-                    sfa_pk[mi] = static_cast<uint32_t>(smSFA[ST][(t & 1) ? (r0_s + 8) : r0_s]);
-                }
                 const uint32_t sfb_pk = static_cast<uint32_t>(smSFB[ST][nw]);
-                compute_kb(st_tag, std::integral_constant<int, 0>{}, sfa_pk, sfb_pk);
-                compute_kb(st_tag, std::integral_constant<int, 1>{}, sfa_pk, sfb_pk);
+                compute_kb(st_tag, std::integral_constant<int, 0>{}, sfb_pk);
+                compute_kb(st_tag, std::integral_constant<int, 1>{}, sfb_pk);
             };
 
             if (k_steps_slice > 0) issue_step(0, 0);
@@ -362,6 +344,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
             // Lane-coalesced L2-resident checkpoint (computed on demand -> 0 extra live regs!)
             // Explicit L2::evict_last on slice_r 0..2 stores/loads and L2::evict_first
             // on final slice_r==3 read cuts Persist2CTA by -0.35 ms on GB10 silicon!
+            const uint64_t el = wc4_evict_last_pol();
             float2* slot_base = reinterpret_cast<float2*>(l2_scratch + static_cast<size_t>(cta_id) * 2u * kPersistSlotFloats)
                               + warp_id * (32 * 32) + lane;
             if (slice_r == 0) {
@@ -387,21 +370,19 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
                     }
                 __syncthreads();
             } else if (W == 4 && slice_r == 2) {
-                float2* slot1 = slot_base + kSlot1F2Off;
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi)
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
                         const int idx = (mi * 4 + ni) * 2;
-                        wc4_st_f2_el(&slot1[(idx + 0) * 32], make_float2(d0[mi][ni], d1[mi][ni]), el);
-                        wc4_st_f2_el(&slot1[(idx + 1) * 32], make_float2(d2[mi][ni], d3[mi][ni]), el);
+                        wc4_st_f2_el(&slot_base[kSlot1F2Off + (idx + 0) * 32], make_float2(d0[mi][ni], d1[mi][ni]), el);
+                        wc4_st_f2_el(&slot_base[kSlot1F2Off + (idx + 1) * 32], make_float2(d2[mi][ni], d3[mi][ni]), el);
                     }
                 __syncthreads();
             } else {
                 // Last slice: Final exact canonical tree sum -> smC_bf -> coalesced uint4!
                 __syncthreads();
                 const uint64_t ef = wc4_evict_first_pol();
-                float2* slot1 = slot_base + kSlot1F2Off;
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
                     const int lr0 = wm + mi * 16 + g, lr1 = lr0 + 8;
@@ -412,8 +393,8 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
                         const float2 s01b = wc4_ld_f2_el(&slot_base[(idx + 1) * 32], ef);
                         float2 p2a{}, p2b{};
                         if constexpr (W == 4) {
-                            p2a = wc4_ld_f2_el(&slot1[(idx + 0) * 32], ef);
-                            p2b = wc4_ld_f2_el(&slot1[(idx + 1) * 32], ef);
+                            p2a = wc4_ld_f2_el(&slot_base[kSlot1F2Off + (idx + 0) * 32], ef);
+                            p2b = wc4_ld_f2_el(&slot_base[kSlot1F2Off + (idx + 1) * 32], ef);
                         }
                         const float f0 = wob_final_sum<W>(s01a.x, p2a.x, d0[mi][ni]);
                         const float f1 = wob_final_sum<W>(s01a.y, p2a.y, d1[mi][ni]);
