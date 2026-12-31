@@ -1,4 +1,4 @@
-<h1 align="center">DeepSeek V4.1 Flash on NVIDIA DGX Spark GB10 (<code>TP4 &amp; TP3</code>)</h1>
+<h1 align="center">DeepSeek V4.1 Flash on DGX Spark GB10 (<code>TP4/TP3</code>)</h1>
 
 <p align="center">
   <img src="assets/brand_badges.svg" alt="NVIDIA DGX Spark GB10 3x-4x · DeepSeek V4.1 Flash · 100% Native · Vision Active · MIT">
@@ -59,12 +59,12 @@
 
 When one Spark in a 4-node switchless ring goes offline or serves another workload, the remaining three Sparks form an open 2-cable daisy-chain (`End0 ↔ Mid [CX-7 relay] ↔ End1`) with **zero switch, zero recabling, and no 3-cable triangle**:
 
-| Metric | 3× GB10 2-Cable Serving (`engines/spark-ds41f/` · `net-sircl`) | Native `ds41-fast` 2-Cable Chain (`DS41_TP3_CHAIN2=1`) |
+| Metric | 3× 2-Cable Serving (`spark-ds41f`) | Native `ds41-fast` 2-Cable (`DS41_TP3_CHAIN2=1`) |
 | :--- | ---: | :--- |
-| Prompt 80K / 138.7K | **8,815 / 8,703 tok/s** | Verified RoCE reduction: **11.3 µs** (`M=1`) · **24.9 µs** (`M=6`) |
+| Prompt 80K / 138.7K | **8,815 / 8,703 tok/s** | Verified RoCE: **11.3 µs** (M=1) · **24.9 µs** (M=6) |
 | Prose / Code (1 user) | **54.8 / 103.3 tok/s** | Bit-exact `(r0+r1)+r2` **0-ULP** canonical order |
-| Decode (4 users) | **182.8 tok/s** | Per-link `CU_MEM_HOST_NUMA` TX/RX staging + pinned fallback |
-| 100K Context / Vision | **60.9 tok/s** · **0.56 s** vision | Full native TP3 serving integration landing in next release |
+| Decode (4 users) | **182.8 tok/s** | Per-link `CU_MEM_HOST_NUMA` TX/RX + pinned fallback |
+| 100K Context / Vision | **60.9 tok/s** · **0.56 s** | Full native TP3 serving landing in next release |
 
 <sub>*Production 2-cable TP3 serving runs today via `engines/spark-ds41f/` (`net-sircl` hardware relay + 8-way SLRU Disk-Engram, live-verified on stock `4 KiB` kernel at `2,000 MHz` cap). Native `engines/ds41-fast/` physical 2-cable CX-7 RoCE chain reduction (`DS41_TP3_CHAIN2=1`) is live-verified on 3× GB10 silicon (`11.3 µs` M=1 / `24.9 µs` M=6, `0 ULP`); full end-to-end TP3 pack/serve integration is underway for the next release.*</sub>
 
