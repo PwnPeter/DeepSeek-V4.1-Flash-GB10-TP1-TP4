@@ -28,7 +28,8 @@ distributed separately under DeepSeek AI's model license.
 Built upon and compatible with the following open-source upstream projects:
 
 - christopherowen/spark-ds41f (Apache-2.0):
-  Base spark-ds41f:1107 container runtime, TileLang serving integration,
+  Base spark-ds41f container runtime (CUDA 13.5, TileLang v0.1.16, sparknet 0.9.4,
+  and legacy 1107 overlay), TileLang serving integration,
   Disk-Engram reader, O_DIRECT loader, and DSpark speculative decoding layout.
   https://github.com/christopherowen/spark-ds41f
 

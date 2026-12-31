@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PwnPeter <PwnPeter@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:00:00 +0000
+Subject: [PATCH] Floor DirectMesh timeout by SPARKNET_ROCE_TIMEOUT_MS
+
+---
+ sparknet/oneshot/mesh.py  | 12 +++++++++---
+ tests/test_direct_mesh.py |  8 +++++---
+ 2 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/sparknet/oneshot/mesh.py b/sparknet/oneshot/mesh.py
+index ba79623..9446b83 100644
+--- a/sparknet/oneshot/mesh.py
++++ b/sparknet/oneshot/mesh.py
+@@ -217,11 +217,17 @@ def _load_libc() -> ctypes.CDLL | None:
+     return _LIBC
+ 
+ 
++DEFAULT_MESH_TIMEOUT_FLOOR_MS = 120_000
++
++
+ def _resolve_mesh_timeout_ms(timeout_ms: int | None) -> int:
+-    """Resolve ``DirectMesh``'s wait timeout from an explicit argument or ``SPARKNET_ROCE_TIMEOUT_MS``."""
++    """Resolve ``DirectMesh``'s wait timeout, floored by ``SPARKNET_ROCE_TIMEOUT_MS`` (default 120 s)."""
++    env_floor = _checked_timeout_ms(
++        _env_int(*ENV_TIMEOUT_MS, default=DEFAULT_MESH_TIMEOUT_FLOOR_MS)
++    )
+     if timeout_ms is None:
+-        return _checked_timeout_ms(_env_int(*ENV_TIMEOUT_MS, default=DEFAULT_TIMEOUT_MS))
+-    return _checked_timeout_ms(timeout_ms)
++        return env_floor
++    return max(_checked_timeout_ms(timeout_ms), env_floor)
+ 
+ 
+ class DirectMesh:
+diff --git a/tests/test_direct_mesh.py b/tests/test_direct_mesh.py
+index 1f47ab9..ca86401 100644
+--- a/tests/test_direct_mesh.py
++++ b/tests/test_direct_mesh.py
+@@ -52,11 +52,13 @@ class DirectMeshExportTest(unittest.TestCase):
+ 
+         with patch.dict(os.environ, {}, clear=False):
+             os.environ.pop("SPARKNET_ROCE_TIMEOUT_MS", None)
+-            self.assertEqual(_resolve_mesh_timeout_ms(None), 10_000)
+-            self.assertEqual(_resolve_mesh_timeout_ms(25_000), 25_000)
++            self.assertEqual(_resolve_mesh_timeout_ms(None), 120_000)
++            self.assertEqual(_resolve_mesh_timeout_ms(25_000), 120_000)
++            self.assertEqual(_resolve_mesh_timeout_ms(180_000), 180_000)
+         with patch.dict(os.environ, {"SPARKNET_ROCE_TIMEOUT_MS": "60000"}, clear=False):
+             self.assertEqual(_resolve_mesh_timeout_ms(None), 60_000)
+-            self.assertEqual(_resolve_mesh_timeout_ms(15_000), 15_000)
++            self.assertEqual(_resolve_mesh_timeout_ms(15_000), 60_000)
++            self.assertEqual(_resolve_mesh_timeout_ms(90_000), 90_000)
+         with self.assertRaises(ValueError):
+             _resolve_mesh_timeout_ms(0)
+ 
+-- 
+2.43.0
+

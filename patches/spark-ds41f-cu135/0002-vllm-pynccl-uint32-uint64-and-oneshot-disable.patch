@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PwnPeter <PwnPeter@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:00:00 +0000
+Subject: [PATCH] Add uint32/uint64 PyNCCL mappings and sparknet oneshot
+ disable
+
+---
+ .../device_communicators/cuda_communicator.py          | 10 ++++++++++
+ .../distributed/device_communicators/pynccl_wrapper.py |  2 ++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index debed27e7..925069c25 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -43,7 +43,16 @@ _SHARED_PYNCCL: dict[tuple, list] = {}
+ _SHARED_ROCE: dict[tuple, list] = {}
+ 
+ 
++def _sparknet_oneshot_disabled() -> bool:
++    for _k in ("SPARKNET_DISABLE_ONESHOT", "EXP_DISABLE_SPARKNET_ONESHOT"):
++        if os.environ.get(_k, "").strip().lower() in ("1", "true", "yes", "on"):
++            return True
++    return False
++
++
+ def _roce_only_requested() -> bool:
++    if _sparknet_oneshot_disabled():
++        return False
+     if os.environ.get("VLLM_DISABLE_PYNCCL", "0").strip() != "1":
+         return False
+     raw = os.environ.get("SPARKNET_ROCE_DIRECT_MESH_MB", "0").strip()
+@@ -244,6 +253,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
+         self.use_aiter_tp_all_gather: bool = False
+         if (
+             not self._roce_only_policy
++            and not _sparknet_oneshot_disabled()
+             and self.world_size > 1
+             and use_custom_allreduce
+             and current_platform.is_cuda()
+diff --git a/vllm/distributed/device_communicators/pynccl_wrapper.py b/vllm/distributed/device_communicators/pynccl_wrapper.py
+index 3c9bcdfc6..a05b7ff63 100644
+--- a/vllm/distributed/device_communicators/pynccl_wrapper.py
++++ b/vllm/distributed/device_communicators/pynccl_wrapper.py
+@@ -119,7 +119,9 @@ class ncclDataTypeEnum:
+             torch.int8: cls.ncclInt8,
+             torch.uint8: cls.ncclUint8,
+             torch.int32: cls.ncclInt32,
++            torch.uint32: cls.ncclUint32,
+             torch.int64: cls.ncclInt64,
++            torch.uint64: cls.ncclUint64,
+             torch.float16: cls.ncclFloat16,
+             torch.float32: cls.ncclFloat32,
+             torch.float64: cls.ncclFloat64,
+-- 
+2.43.0
+
