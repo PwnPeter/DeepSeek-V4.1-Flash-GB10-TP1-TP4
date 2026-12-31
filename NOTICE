@@ -1,21 +1,28 @@
 DeepSeek V4.1 Flash on NVIDIA DGX Spark GB10 (TP3 & TP4) — 100% Native Weights
 Copyright (c) 2026 PwnPeter
 
-All custom SM 12.1a CUDA kernels, 2-bit Lloyd-Max G64 draft vocabulary screening
-and Top-32 exact native rescoring, lossless FP8 Strands decode GEMV, 8-way
-scan-resistant SLRU Disk-Engram row caching, 32-slot io_uring O_DIRECT loader
-tuning, per-request CopySuffix verbatim matching and adaptive verification
-arbiter, switchless 2-cable open-chain TP3 (net-sircl) runtime integration and
-packed MXFP8 wire codec, build/launch/benchmark scripts, test suites, visual
-assets, and documentation in this repository are Copyright (c) 2026 PwnPeter.
+All engine optimizations, promoted SM 12.1a decode defaults, CU_MEM_HOST_NUMA
+RoCE transport staging, open 2-cable TP3 chain transport (DS41_TP3_CHAIN2=1),
+opt-in stable-thinking prefix encoding, custom SM 12.1a CUDA kernels, 8-way
+scan-resistant SLRU Disk-Engram row caching, 2-cable net-sircl TP3 runtime
+integration, build/launch/benchmark scripts, test suites, visual assets, and
+documentation added or modified in this repository are Copyright (c) 2026
+PwnPeter.
 
-Under the Apache License, Version 2.0 (Sections 4(c) and 4(d)), any
-redistribution or derivative work MUST retain this NOTICE file and preserve
-the attribution to PwnPeter and the upstream projects listed below.
+License Breakdown:
+- engines/ds41-fast/: MIT License (see engines/ds41-fast/LICENSE and
+  engines/ds41-fast/CREDITS.md).
+- engines/spark-ds41f/, scripts/, assets/, and root repository materials:
+  Apache License, Version 2.0 (see root LICENSE).
+
+Under the MIT License and the Apache License, Version 2.0 (Sections 4(c) and
+4(d)), any redistribution or derivative work MUST retain the applicable LICENSE
+file and this NOTICE file, preserving attribution to PwnPeter and the upstream
+projects listed below.
 
 Trademarks: The NVIDIA, DGX Spark, and DeepSeek names and logos shown in
-assets/ belong to their respective owners. They identify the supported
-hardware and model only and do not imply sponsorship or endorsement.
+assets/ belong to their respective owners. They identify the supported hardware
+and model only and do not imply sponsorship or endorsement.
 
 ================================================================================
 Upstream & Third-Party Notices
@@ -27,30 +34,42 @@ distributed separately under DeepSeek AI's model license.
 
 Built upon and compatible with the following open-source upstream projects:
 
-- christopherowen/spark-ds41f (Apache-2.0):
-  Base spark-ds41f container runtime (CUDA 13.5, TileLang v0.1.16, sparknet 0.9.4,
-  and legacy 1107 overlay), TileLang serving integration,
-  Disk-Engram reader, O_DIRECT loader, and DSpark speculative decoding layout.
-  https://github.com/christopherowen/spark-ds41f
+- knapcio/ds41-fast (MIT):
+  Primary standalone C++17 / CUDA (sm_121a) / libibverbs / zero-dependency Rust
+  DeepSeek-V4.1-Flash inference engine in engines/ds41-fast/.
+  https://github.com/knapcio/ds41-fast
 
-- vLLM (Apache-2.0):
-  Core vLLM v1 model runner, distributed communicators, and speculative
-  decoding interfaces extended by the bind-mount overlay in overlay/.
-  https://github.com/vllm-project/vllm
+- tu95/sparking (MIT):
+  RoCE ring safety hardening (relay bounds checks, CQE ordering invariants,
+  SCHED_FIFO RT-budget guard), streaming SHA-256 verification concepts, and
+  community benchmark reference.
+  https://github.com/tu95/sparking
+
+- Aldrise/aldrise-dsv41-spark (Apache-2.0):
+  Clean-room inspiration for the opt-in DS41_STABLE_THINKING_PREFIX KV-prefix
+  preservation encoding across reasoning effort / thinking toggles.
+
+- christopherowen/spark-ds41f (Apache-2.0):
+  Secondary CUDA 13.5 / TileLang v0.1.16 / sparknet 0.9.4 runtime overlay and
+  production 2-cable TP3 failover integration in engines/spark-ds41f/.
+  https://github.com/christopherowen/spark-ds41f
 
 - FujitsuPolycom/net-sircl (Apache-2.0):
   Switchless direct-cabled NCCL network plugin and fabric-tool used for
-  2-cable open-chain TP3 hardware relay across ConnectX-7 NICs.
+  2-cable open-chain TP3 hardware relay in engines/spark-ds41f/.
   https://github.com/FujitsuPolycom/net-sircl
+
+- vLLM (Apache-2.0):
+  Core vLLM v1 model runner, distributed communicators, and speculative
+  decoding interfaces extended by engines/spark-ds41f/overlay/.
+  https://github.com/vllm-project/vllm
 
 - christopherowen/dgx-spark-networking / Sparknet (Apache-2.0):
   Switchless one-shot RoCEv2 collectives for 4-node DGX Spark rings.
   https://github.com/christopherowen/dgx-spark-networking
 
-- TileLang (Apache-2.0):
-  SM 12.1a TileLang kernel compilation and PDL-chained vocabulary/collective
-  primitives.
-
-- local-inference-lab/b12x (Apache-2.0):
-  Original O_DIRECT bounce-ring checkpoint loader design extended in
-  overlay/direct_io/.
+- blaesus/dsgb10 & blaesus/dsgx10 (MIT), Picom-code/pico-dgx-ds4 (MIT),
+  MiaAI-Lab (MIT / Apache-2.0), TileLang (Apache-2.0), and
+  local-inference-lab/b12x (Apache-2.0):
+  Foundational DGX Spark RoCE ring, SM 12.1a kernel, and O_DIRECT designs
+  credited in engines/ds41-fast/CREDITS.md and engines/spark-ds41f/.
