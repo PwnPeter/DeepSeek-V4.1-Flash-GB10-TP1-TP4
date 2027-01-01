@@ -732,6 +732,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_cert_n_surv_, static_cast<size_t>(cert_int8_max_m_) * sizeof(int32_t), "d_cert_n_surv") ||
         !alloc_z(&d_arg_scores_, static_cast<size_t>(max_M) * sizeof(double), "d_arg_scores") ||
         !alloc_z(&d_arg_ids_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_arg_ids") ||
+        !alloc_z(&d_argmax_split_scores_, static_cast<size_t>(ds41::lmhead_split::kSplitArgmaxScratchElems) * sizeof(double), "d_argmax_split_scores") ||
+        !alloc_z(&d_argmax_split_ids_, static_cast<size_t>(ds41::lmhead_split::kSplitArgmaxScratchElems) * sizeof(int32_t), "d_argmax_split_ids") ||
         !alloc_z(&d_lm_arg_local_, static_cast<size_t>(lm_arg_cap_) * sizeof(DistributedArgmaxCandidate), "d_lm_arg_local") ||
         !alloc_z(&d_lm_arg_gather_, static_cast<size_t>(kWorldSize) * static_cast<size_t>(lm_arg_cap_) * sizeof(DistributedArgmaxCandidate), "d_lm_arg_gather") ||
         !alloc_z(&d_sample_seeds_, static_cast<size_t>(max_M) * sizeof(uint64_t), "d_sample_seeds") ||
@@ -747,6 +749,7 @@ bool Ds41Tp4Runtime::init(
     }
     pre_think_ckpt_enabled_ = ds41::pre_think_ckpt::effective_enabled(
         ds41::pre_think_ckpt::enabled_from_env(weights_->world_size()), ds41::pre_think_ckpt::requirements_in_env());
+    lmhead_split_argmax_enabled_ = ds41::lmhead_split::env_enabled();
     if (pre_think_ckpt_enabled_) {
         const size_t pt_carry_bytes =
             static_cast<size_t>(cfg_.max_slots) * ds41::pre_think_ckpt::kCarryFloats * sizeof(float);
@@ -5169,6 +5172,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_cert_surv_ids_); freep(d_cert_n_surv_); freep(d_g16_thresholds_); freep(d_dspark_g16_cand_);
     cert_head_rows_ = 0;
     freep(d_arg_scores_); freep(d_arg_ids_);
+    freep(d_argmax_split_scores_); freep(d_argmax_split_ids_);
     freep(d_lm_arg_local_); freep(d_lm_arg_gather_);
     {
         freeh(h_stage_stamps_);

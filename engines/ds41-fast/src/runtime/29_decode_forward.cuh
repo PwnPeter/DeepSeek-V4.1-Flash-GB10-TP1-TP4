@@ -287,9 +287,11 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                         return false;
                     }
                     if (do_local_argmax) {
-                        rt_lm_head_local_argmax_kernel<<<mc, 256, 0, stream_>>>(
+                        launch_rt_lm_head_local_argmax<false>(
                             d_logits_local_, d_sample_seeds_ + m0, d_sample_pos_ + m0, d_sample_temps_ + m0,
-                            d_arg_scores_ + m0, d_arg_ids_ + m0, mc, V_local, vocab_off, d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize);
+                            d_arg_scores_ + m0, d_arg_ids_ + m0, mc, V_local, vocab_off,
+                            d_argmax_split_scores_, d_argmax_split_ids_, lmhead_split_argmax_enabled_, stream_,
+                            d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize);
                         if (!check_cuda(cudaPeekAtLastError(), "run_decode_graph_segment lm_head argmax", err_out)) {
                             (void)rejoin_aux_stream("run_decode_graph_segment argmax error aux join");
                             return false;
@@ -4572,9 +4574,11 @@ bool Ds41Tp4Runtime::forward_tokens(
                 }
 
                 if (!skip_target_sample_eager) {
-                    rt_lm_head_local_argmax_kernel<false><<<mc, 256, 0, stream_>>>(
+                    launch_rt_lm_head_local_argmax<false>(
                         d_logits_local_, d_sample_seeds_ + m0, d_sample_pos_ + m0, d_sample_temps_ + m0,
-                        d_arg_scores_ + m0, d_arg_ids_ + m0, mc, V_local, vocab_off, d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize);
+                        d_arg_scores_ + m0, d_arg_ids_ + m0, mc, V_local, vocab_off,
+                        d_argmax_split_scores_, d_argmax_split_ids_, lmhead_split_argmax_enabled_, stream_,
+                        d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize);
                     if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel", err_out)) {
                         return false;
                     }
@@ -6257,9 +6261,10 @@ bool Ds41Tp4Runtime::run_wide_dense_lm_head(
             op_prof_->lm_head_gemm_ms += static_cast<double>(ms);
             cudaEventRecord(prof_ev0_, stream_);
         }
-        rt_lm_head_local_argmax_kernel<false><<<M_head, 256, 0, stream_>>>(
+        launch_rt_lm_head_local_argmax<false>(
             d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
             d_arg_scores_, d_arg_ids_, M_head, nv, vocab_off + v0,
+            d_argmax_split_scores_, d_argmax_split_ids_, lmhead_split_argmax_enabled_, stream_,
             (v0 == 0) ? d_x_norm_ : nullptr);
         if (!check_cuda(cudaPeekAtLastError(), "wide rt_lm_head_local_argmax_kernel", err_out)) {
             return false;

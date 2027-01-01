@@ -964,9 +964,10 @@ bool Ds41Tp4Runtime::compute_chunk_prompt_logprobs(
         *dma_score = 0.0;
         *dma_id = 0;
         if (tile_ok && is_last_tile) {
-            rt_lm_head_local_argmax_kernel<<<1, 256, 0, stream_>>>(
+            launch_rt_lm_head_local_argmax<false>(
                 d_logits_local_ + static_cast<size_t>(mc - 1) * static_cast<size_t>(V_local),
-                nullptr, nullptr, nullptr, d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off);
+                nullptr, nullptr, nullptr, d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off,
+                d_argmax_split_scores_, d_argmax_split_ids_, lmhead_split_argmax_enabled_, stream_);
             if (cudaGetLastError() != cudaSuccess ||
                 cudaMemcpyAsync(dma_score.get(), d_arg_scores_, sizeof(double),
                                 cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||

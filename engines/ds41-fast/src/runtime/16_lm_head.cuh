@@ -180,6 +180,258 @@ __global__ void rt_lm_head_local_argmax_kernel(
     }
 }
 
+// Multi-CTA split-vocab local argmax pass 1 (harvested from sgl-project/sglang Apache-2.0 #63602):
+// Grid = (M_chunk, num_splits), 256 threads/CTA. Each CTA scans a 4-float-aligned disjoint slice
+// [v_begin, v_end) of [0, V_local) and writes its partial (score, id) winner. CTA split_idx==0
+// performs the optional all-zero hidden-row check once per row.
+template <bool HasGrammarMask = false>
+__global__ __launch_bounds__(256) void rt_lm_head_local_argmax_split_part_kernel(
+    const float* __restrict__ local_logits, // [M_chunk, V_local]
+    const uint64_t* __restrict__ seeds,     // [M_chunk]
+    const uint64_t* __restrict__ seq_pos,   // [M_chunk]
+    const float* __restrict__ temps,        // [M_chunk]
+    double* __restrict__ part_scores,       // [M_chunk, num_splits]
+    int32_t* __restrict__ part_ids,         // [M_chunk, num_splits]
+    int M_chunk, int V_local, int vocab_offset, int num_splits,
+    const __nv_bfloat16* __restrict__ hidden = nullptr,
+    const uint32_t* __restrict__ grammar_masks = nullptr,
+    const uint8_t* __restrict__ grammar_row_active = nullptr,
+    int grammar_vocab_words = 0
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    const int split_idx = static_cast<int>(blockIdx.y);
+    if (m >= M_chunk || split_idx >= num_splits) return;
+
+    int v_begin = 0;
+    int v_end = 0;
+    ds41::lmhead_split::split_vocab_range(V_local, split_idx, num_splits, v_begin, v_end);
+    const int part_len = v_end - v_begin;
+    const int part_vocab_off = vocab_offset + v_begin;
+
+    const int tid = static_cast<int>(threadIdx.x); // 256 threads
+    const float* row = local_logits + static_cast<size_t>(m) * static_cast<size_t>(V_local);
+    const float* part_row = row + v_begin;
+    const float temp = temps ? temps[m] : 0.0f;
+    const bool greedy = (!isfinite(temp) || temp <= 0.0f);
+    const double inv_t = greedy ? 1.0 : (1.0 / static_cast<double>(temp));
+    const uint64_t seed = seeds ? seeds[m] : 0ULL;
+    const uint64_t pos  = seq_pos ? seq_pos[m] : 0ULL;
+    const uint32_t* row_mask = nullptr;
+    uint32_t mask_words = 0u;
+    if constexpr (HasGrammarMask) {
+        if (grammar_masks && grammar_row_active && grammar_vocab_words > 0 && grammar_row_active[m] != 0u) {
+            row_mask = grammar_masks + static_cast<size_t>(m) * static_cast<size_t>(grammar_vocab_words);
+            mask_words = static_cast<uint32_t>(grammar_vocab_words);
+        }
+    }
+
+    __shared__ int sm_cta_ord;
+    if (tid == 0) sm_cta_ord = dev_float_to_ordered_int(-3.4e38f);
+    __syncthreads();
+
+    double best_s = -1e300;
+    int32_t best_id = vocab_offset;
+    bool bad = false;
+    if (split_idx == 0 && hidden != nullptr) {
+        const __nv_bfloat16* h_row = hidden + static_cast<size_t>(m) * kHiddenSize;
+        bool nonzero = false;
+        if (((reinterpret_cast<uintptr_t>(h_row) & 15u) == 0u) && ((kHiddenSize & 7) == 0)) {
+            const uint4* h_u4 = reinterpret_cast<const uint4*>(h_row);
+            const int k8 = kHiddenSize >> 3;
+            for (int k = tid; k < k8; k += static_cast<int>(blockDim.x)) {
+                const uint4 xv = ds41::prim::ld_global_cs_u4(h_u4 + k);
+                nonzero |= (((xv.x | xv.y | xv.z | xv.w) & 0x7FFF7FFFu) != 0u);
+            }
+        } else {
+            for (int k = tid; k < kHiddenSize; k += static_cast<int>(blockDim.x)) {
+                nonzero |= (__bfloat162float(h_row[k]) != 0.0f);
+            }
+        }
+        bad = __syncthreads_or(nonzero ? 1 : 0) == 0;
+    }
+
+    if (greedy) {
+        auto update_greedy = [&](float lv, int32_t gid) {
+            bad |= !isfinite(lv);
+            if constexpr (HasGrammarMask) {
+                if (row_mask != nullptr) {
+                    const uint32_t u = static_cast<uint32_t>(gid);
+                    const uint32_t w = u >> 5;
+                    if (gid < 0 || w >= mask_words || (((row_mask[w] >> (u & 31u)) & 1u) == 0u)) {
+                        return;
+                    }
+                }
+            }
+            const double l = isfinite(lv) ? static_cast<double>(lv) : -1e300;
+            ds41::lmhead_split::merge_argmax_pair(best_s, best_id, l, gid);
+        };
+        const uintptr_t row_addr = reinterpret_cast<uintptr_t>(part_row);
+        if ((row_addr & 3u) == 0u && part_len >= 4) {
+            const int head = ((row_addr & 15u) == 0u) ? 0 : static_cast<int>((16u - (row_addr & 15u)) >> 2);
+            const int head_end = (head < part_len) ? head : part_len;
+            for (int v = tid; v < head_end; v += static_cast<int>(blockDim.x)) {
+                update_greedy(part_row[v], part_vocab_off + v);
+            }
+            const int vec_n = (part_len - head_end) >> 2;
+            const float* vec_base = part_row + head_end;
+            for (int vi = tid; vi < vec_n; vi += static_cast<int>(blockDim.x)) {
+                const int v0 = head_end + (vi << 2);
+                const float4 fv = ds41::prim::ld_global_cs_f4(vec_base + (vi << 2));
+                update_greedy(fv.x, part_vocab_off + v0 + 0);
+                update_greedy(fv.y, part_vocab_off + v0 + 1);
+                update_greedy(fv.z, part_vocab_off + v0 + 2);
+                update_greedy(fv.w, part_vocab_off + v0 + 3);
+            }
+            const int tail_start = head_end + (vec_n << 2);
+            for (int v = tail_start + tid; v < part_len; v += static_cast<int>(blockDim.x)) {
+                update_greedy(part_row[v], part_vocab_off + v);
+            }
+        } else {
+            for (int v = tid; v < part_len; v += static_cast<int>(blockDim.x)) {
+                update_greedy(part_row[v], part_vocab_off + v);
+            }
+        }
+    } else {
+        const float inv_t_f = static_cast<float>(inv_t);
+        for (int v0 = 0; v0 < part_len; v0 += static_cast<int>(blockDim.x)) {
+            const int v = v0 + tid;
+            bool active = (v < part_len);
+            const float lv = active ? part_row[v] : 0.0f;
+            bad |= (active && !isfinite(lv));
+            const int32_t gid = part_vocab_off + v;
+            if constexpr (HasGrammarMask) {
+                if (active && row_mask != nullptr) {
+                    const uint32_t u = static_cast<uint32_t>(gid);
+                    const uint32_t w = u >> 5;
+                    active = (gid >= 0 && w < mask_words && (((row_mask[w] >> (u & 31u)) & 1u) != 0u));
+                }
+            }
+            dev_philox_gumbel_f64_update_warp_pruned(
+                active, seed, pos, static_cast<uint32_t>(gid),
+                lv, inv_t, inv_t_f, 1.0, 1.0f,
+                &sm_cta_ord, best_s, best_id);
+        }
+    }
+    if (bad) best_s = ds41::numeric_guard::fault_score();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int num_warps = static_cast<int>(blockDim.x + 31u) >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const double os = __shfl_xor_sync(0xFFFFFFFFu, best_s, off);
+        const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);
+        ds41::lmhead_split::merge_argmax_pair(best_s, best_id, os, oid);
+    }
+    __shared__ double sm_s[32];
+    __shared__ int32_t sm_id[32];
+    if (lane == 0) {
+        sm_s[warp] = best_s;
+        sm_id[warp] = best_id;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double ws = (lane < num_warps) ? sm_s[lane] : -CUDART_INF;
+        int32_t wid = (lane < num_warps) ? sm_id[lane] : vocab_offset;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const double os = __shfl_xor_sync(0xFFFFFFFFu, ws, off);
+            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, wid, off);
+            ds41::lmhead_split::merge_argmax_pair(ws, wid, os, oid);
+        }
+        if (lane == 0) {
+            const size_t out_idx = static_cast<size_t>(m) * static_cast<size_t>(num_splits) + static_cast<size_t>(split_idx);
+            part_scores[out_idx] = ws;
+            part_ids[out_idx] = wid;
+        }
+    }
+}
+
+// Multi-CTA split-vocab local argmax pass 2: 1 warp (32 lanes) per row deterministically merges
+// num_splits <= 16 partial winners and emits exact single-CTA router_guard::report_head(m).
+template <bool HasGrammarMask = false>
+__global__ __launch_bounds__(32) void rt_lm_head_local_argmax_split_merge_kernel(
+    const double* __restrict__ part_scores, // [M_chunk, num_splits]
+    const int32_t* __restrict__ part_ids,   // [M_chunk, num_splits]
+    double* __restrict__ out_best_score,    // [M_chunk]
+    int32_t* __restrict__ out_best_id,      // [M_chunk]
+    int M_chunk, int num_splits, int vocab_offset,
+    const uint32_t* __restrict__ grammar_masks = nullptr,
+    const uint8_t* __restrict__ grammar_row_active = nullptr,
+    int grammar_vocab_words = 0
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M_chunk) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    double ws = -CUDART_INF;
+    int32_t wid = vocab_offset;
+    if (lane < num_splits) {
+        const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(num_splits) + static_cast<size_t>(lane);
+        ws = part_scores[idx];
+        wid = part_ids[idx];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const double os = __shfl_xor_sync(0xFFFFFFFFu, ws, off);
+        const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, wid, off);
+        ds41::lmhead_split::merge_argmax_pair(ws, wid, os, oid);
+    }
+    if (lane == 0) {
+        out_best_score[m] = ws;
+        out_best_id[m] = wid;
+        if constexpr (HasGrammarMask) {
+            const bool has_mask = (grammar_masks != nullptr && grammar_row_active != nullptr &&
+                                   grammar_vocab_words > 0 && grammar_row_active[m] != 0u);
+            const bool row_bad = has_mask
+                ? (ws >= 1e300 || isnan(ws))
+                : ds41::numeric_guard::score_faulted(ws);
+            if (row_bad) ds41::router_guard::report_head(m);
+        } else {
+            if (ds41::numeric_guard::score_faulted(ws)) ds41::router_guard::report_head(m);
+        }
+    }
+}
+
+template <bool HasGrammarMask = false>
+inline void launch_rt_lm_head_local_argmax(
+    const float* local_logits,
+    const uint64_t* seeds,
+    const uint64_t* seq_pos,
+    const float* temps,
+    double* out_best_score,
+    int32_t* out_best_id,
+    int M_chunk, int V_local, int vocab_offset,
+    double* split_scores,
+    int32_t* split_ids,
+    bool enable_split,
+    cudaStream_t stream,
+    const __nv_bfloat16* hidden = nullptr,
+    const uint32_t* grammar_masks = nullptr,
+    const uint8_t* grammar_row_active = nullptr,
+    int grammar_vocab_words = 0
+) {
+    if (M_chunk <= 0) return;
+    const int splits = (enable_split && split_scores != nullptr && split_ids != nullptr)
+        ? ds41::lmhead_split::choose_local_argmax_splits(M_chunk, V_local)
+        : 1;
+    if (splits > 1) {
+        const dim3 grid(static_cast<unsigned>(M_chunk), static_cast<unsigned>(splits));
+        rt_lm_head_local_argmax_split_part_kernel<HasGrammarMask><<<grid, 256, 0, stream>>>(
+            local_logits, seeds, seq_pos, temps, split_scores, split_ids,
+            M_chunk, V_local, vocab_offset, splits,
+            hidden, grammar_masks, grammar_row_active, grammar_vocab_words);
+        rt_lm_head_local_argmax_split_merge_kernel<HasGrammarMask><<<M_chunk, 32, 0, stream>>>(
+            split_scores, split_ids, out_best_score, out_best_id,
+            M_chunk, splits, vocab_offset,
+            grammar_masks, grammar_row_active, grammar_vocab_words);
+        return;
+    }
+    rt_lm_head_local_argmax_kernel<HasGrammarMask><<<M_chunk, 256, 0, stream>>>(
+        local_logits, seeds, seq_pos, temps, out_best_score, out_best_id,
+        M_chunk, V_local, vocab_offset,
+        hidden, grammar_masks, grammar_row_active, grammar_vocab_words);
+}
+
 // Target 2: Pack local argmax (score, id) into 16B DistributedArgmaxCandidate
 // and reduce 4-rank Direct-MR Ring AllGather right inside Segment-C CUDA Graph (0-ULP exact!).
 template <bool USE_PDL = false, int kFaultCap = kMaxActiveRequests>

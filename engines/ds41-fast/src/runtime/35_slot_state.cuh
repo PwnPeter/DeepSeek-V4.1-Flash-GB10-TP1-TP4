@@ -1066,9 +1066,11 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
                         "lm_head dense linear (slot_state)", err_out)) {
             return false;
         }
-        rt_lm_head_local_argmax_kernel<false><<<1, 256, 0, stream_>>>(
+        launch_rt_lm_head_local_argmax<false>(
             d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-            d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off, d_x_norm_);
+            d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off,
+            d_argmax_split_scores_, d_argmax_split_ids_, lmhead_split_argmax_enabled_, stream_,
+            d_x_norm_);
         if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (slot_state)", err_out)) {
             return false;
         }
@@ -1294,9 +1296,11 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
                                 "lm_head dense linear (batch slot_state scalar)", err_out)) {
                     return false;
                 }
-                rt_lm_head_local_argmax_kernel<<<1, 256, 0, stream_>>>(
+                launch_rt_lm_head_local_argmax<false>(
                     d_logits_local_, d_sample_seeds_ + b, d_sample_pos_ + b, d_sample_temps_ + b,
-                    d_arg_scores_ + b, d_arg_ids_ + b, 1, V_local, vocab_off, d_x_norm_ + static_cast<size_t>(b) * kHiddenSize);
+                    d_arg_scores_ + b, d_arg_ids_ + b, 1, V_local, vocab_off,
+                    d_argmax_split_scores_, d_argmax_split_ids_, lmhead_split_argmax_enabled_, stream_,
+                    d_x_norm_ + static_cast<size_t>(b) * kHiddenSize);
                 if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (batch slot_state scalar)", err_out)) {
                     return false;
                 }
@@ -1307,9 +1311,11 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
                             "lm_head dense linear (batch slot_state)", err_out)) {
                 return false;
             }
-            rt_lm_head_local_argmax_kernel<<<B, 256, 0, stream_>>>(
+            launch_rt_lm_head_local_argmax<false>(
                 d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-                d_arg_scores_, d_arg_ids_, B, V_local, vocab_off, d_x_norm_);
+                d_arg_scores_, d_arg_ids_, B, V_local, vocab_off,
+                d_argmax_split_scores_, d_argmax_split_ids_, lmhead_split_argmax_enabled_, stream_,
+                d_x_norm_);
             if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (batch slot_state)", err_out)) {
                 return false;
             }
@@ -1465,9 +1471,11 @@ bool Ds41Tp4Runtime::sample_rows_masked(
         const size_t mask_words = static_cast<size_t>(n) * kWords;
         std::memcpy(h_masked_->in.masks, masks, mask_words * sizeof(uint32_t));
         if (!queue_stored_rows(rows, n, mask_words, d_masked_logits_, check)) return false;
-        rt_lm_head_local_argmax_kernel<true><<<n, 256, 0, stream_>>>(
+        launch_rt_lm_head_local_argmax<true>(
             d_masked_logits_, d_masked_->in.seeds, d_masked_->in.pos, d_masked_->in.temps, d_masked_->scores, d_masked_->ids,
-            n, weights_->head_weight().rows, weights_->head_vocab_offset(), &d_masked_->x_norm[0][0], d_masked_->in.masks, d_masked_->in.active,
+            n, weights_->head_weight().rows, weights_->head_vocab_offset(),
+            d_argmax_split_scores_, d_argmax_split_ids_, lmhead_split_argmax_enabled_, stream_,
+            &d_masked_->x_norm[0][0], d_masked_->in.masks, d_masked_->in.active,
             static_cast<int>(kWords));
         rt_lm_head_pack_arg_cands_kernel<<<1, 32, 0, stream_>>>(d_masked_->scores, d_masked_->ids, h_masked_->best, n);
         return check(cudaGetLastError(), "masked draw kernels");

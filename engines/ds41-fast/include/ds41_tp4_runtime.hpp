@@ -58,6 +58,7 @@
 #include "ds41_dspark_tile.hpp"
 #include "ds41_graph_seam_overlap.hpp"
 #include "ds41_wide_decode.hpp"
+#include "ds41_lmhead_split_argmax.hpp"
 
 #include <algorithm>
 #include <array>
@@ -5643,6 +5644,9 @@ private:
     float*         d_logits_local_  = nullptr; // [max_logits_rows, head_rows]
     double*        d_arg_scores_    = nullptr; // [max_M]
     int32_t*       d_arg_ids_       = nullptr; // [max_M]
+    double*        d_argmax_split_scores_ = nullptr; // [kSplitArgmaxScratchElems] split-vocab argmax partial scores
+    int32_t*       d_argmax_split_ids_    = nullptr; // [kSplitArgmaxScratchElems] split-vocab argmax partial IDs
+    bool           lmhead_split_argmax_enabled_ = true;
     DistributedArgmaxCandidate* d_lm_arg_local_  = nullptr; // [lm_arg_cap_] packed local argmax
     DistributedArgmaxCandidate* d_lm_arg_gather_ = nullptr; // [4 * lm_arg_cap_] ring-gathered argmax
     int            lm_arg_cap_                   = 0;       // allocated row capacity of d_lm_arg_local_/gather_
