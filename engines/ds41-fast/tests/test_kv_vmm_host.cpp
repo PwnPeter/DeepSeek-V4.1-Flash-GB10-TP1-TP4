@@ -2745,6 +2745,72 @@ void test_lazy_vision_kv_reserve_and_combined_make_room() {
     REQ_CHECK(common.find("run_kv_make_room(0ULL)") != std::string::npos);
 }
 
+static void test_pressure_shrink_refill_pause_and_idle_evict() {
+    using TP = GrowPace::TimePoint;
+    const TP t0(std::chrono::milliseconds(100000));
+
+    // 1. note_pressure_shrink pauses speculative soft/headroom slabs for kPressureShrinkPauseMs (5 s),
+    //    while still allowing hard-required slab growth immediately.
+    {
+        GrowPace pace;
+        pace.note_pressure_shrink(t0);
+        REQ_CHECK(pace.extras_after == t0 + std::chrono::milliseconds(kPressureShrinkPauseMs));
+        REQ_CHECK(pace.paused_until == TP{});
+
+        std::vector<std::pair<int, int>> calls;
+        bool grew = false;
+        // At t0 + 1 s (inside pause): skips soft+headroom, maps only hard (128, 0).
+        REQ_CHECK(grow_by_size(
+            pace, t0 + std::chrono::milliseconds(1000), /*soft=*/512, /*hard=*/128, /*headroom=*/2,
+            [&](int pages, int headroom, bool& ok) {
+                calls.push_back({pages, headroom});
+                ok = true;
+                return true;
+            },
+            grew));
+        REQ_CHECK(grew && calls.size() == 1u && calls[0].first == 128 && calls[0].second == 0);
+
+        // At t0 + 5 s (pause expired): resumes speculative soft+headroom (512, 2).
+        calls.clear();
+        grew = false;
+        REQ_CHECK(grow_by_size(
+            pace, t0 + std::chrono::milliseconds(kPressureShrinkPauseMs), /*soft=*/512, /*hard=*/128, /*headroom=*/2,
+            [&](int pages, int headroom, bool& ok) {
+                calls.push_back({pages, headroom});
+                ok = true;
+                return true;
+            },
+            grew));
+        REQ_CHECK(grew && calls.size() == 1u && calls[0].first == 512 && calls[0].second == 2);
+    }
+
+    // 2. note_pressure_shrink never shortens an already longer 30 s slow-refusal pause.
+    {
+        GrowPace pace;
+        const TP t_refuse = t0 + std::chrono::milliseconds(kSlowGrowMs);
+        pace.note(/*committed=*/false, t0, t_refuse);
+        const TP long_until = t_refuse + std::chrono::milliseconds(kGrowPauseMs);
+        REQ_CHECK(pace.extras_after == long_until);
+        pace.note_pressure_shrink(t_refuse + std::chrono::milliseconds(100));
+        REQ_CHECK(pace.extras_after == long_until);
+    }
+
+    // 3. should_evict_idle_parked_under_pressure predicate truth table.
+    REQ_CHECK(should_evict_idle_parked_under_pressure(true, true, false, true, 2, 1u));
+    REQ_CHECK(!should_evict_idle_parked_under_pressure(false, true, false, true, 2, 1u));  // busy
+    REQ_CHECK(!should_evict_idle_parked_under_pressure(true, false, false, true, 2, 1u));  // no pressure
+    REQ_CHECK(!should_evict_idle_parked_under_pressure(true, true, true, true, 2, 1u));    // force_now (make_room)
+    REQ_CHECK(!should_evict_idle_parked_under_pressure(true, true, false, false, 2, 1u));  // already has empty slabs
+    REQ_CHECK(!should_evict_idle_parked_under_pressure(true, true, false, true, 1, 1u));   // min 1 slab already
+    REQ_CHECK(!should_evict_idle_parked_under_pressure(true, true, false, true, 2, 0u));   // no parked slots
+
+    // 4. Source wiring contract in src/engine/10_step_common.cuh.
+    std::ifstream in("src/engine/10_step_common.cuh");
+    std::string common((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    REQ_CHECK(common.find("should_evict_idle_parked_under_pressure") != std::string::npos);
+    REQ_CHECK(common.find("note_pressure_shrink") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -2771,6 +2837,7 @@ int main() {
     test_map_diag_reasons();
     test_lazy_decode_cushion_and_decode_time_vmm_growth();
     test_lazy_vision_kv_reserve_and_combined_make_room();
+    test_pressure_shrink_refill_pause_and_idle_evict();
     std::printf("PASS test_kv_vmm_host (%d checks)\n", g_checks);
     return 0;
 }

@@ -3400,6 +3400,23 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     pool.vmm_state().plan_shrink_slabs(
         vcfg, under_pressure, idle, force_now ? static_cast<uint64_t>(vcfg.shrink_cooldown_ms) : elapsed_ms,
         slabs, reserved_free_pages);
+    if (ds41::kv_vmm::should_evict_idle_parked_under_pressure(
+            idle, under_pressure, force_now, slabs.empty(),
+            pool.vmm_state().mapped_slabs(), engine->parked_mgr.parked_count())) {
+        const auto keep_slots = engine->vision_waiting_prefixes.slots(/*only_needed=*/false, now);
+        while (slabs.empty() && pool.vmm_state().mapped_slabs() > 1) {
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot_if(
+                [&](int32_t slot) {
+                    return std::find(keep_slots.begin(), keep_slots.end(), slot) == keep_slots.end();
+                });
+            if (victim < 0) break;
+            if (!evict_parked_slot_lockstep_locked(engine, victim)) return false;
+            pool.vmm_state().plan_shrink_slabs(
+                vcfg, under_pressure, idle,
+                force_now ? static_cast<uint64_t>(vcfg.shrink_cooldown_ms) : elapsed_ms,
+                slabs, reserved_free_pages);
+        }
+    }
     if (slabs.empty()) return true;
 
     WireKvVmmCmd cmd{};
@@ -3416,7 +3433,12 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
             return false;
         }
     }
-    return kv_vmm_apply_sync_locked(engine, cmd, slabs);
+    bool committed = false;
+    const bool ok = kv_vmm_apply_sync_locked(engine, cmd, slabs, &committed);
+    if (ok && committed && under_pressure) {
+        engine->kv_vmm_grow_pace.note_pressure_shrink(std::chrono::steady_clock::now());
+    }
+    return ok;
 }
 
 // Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out images, nor on

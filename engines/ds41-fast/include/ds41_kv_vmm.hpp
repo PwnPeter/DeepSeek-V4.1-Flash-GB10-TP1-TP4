@@ -78,6 +78,7 @@ inline constexpr int64_t  kDefaultTxTimeoutMs        = 15000;       // longest w
 inline constexpr int64_t  kGrowMapMs                 = 5000;
 inline constexpr int64_t  kSlowGrowMs                = 2000;        // with free 2 MiB pages a growth takes milliseconds
 inline constexpr int64_t  kGrowPauseMs               = 30000;
+inline constexpr int64_t  kPressureShrinkPauseMs     = 5000;        // pause speculative refills after a host-pressure shrink
 
 // Rank 0. A growth that is refused only after seconds stalls every request, and the callers of the growth try again for
 // each parked slot that they drop. So once refused tries have cost kSlowGrowMs, no extra pages are asked for during
@@ -103,7 +104,30 @@ struct GrowPace {
         slow = true;
         extras_after = t1 + pause;
     }
+
+    // Pause speculative extra/headroom slab mapping for kPressureShrinkPauseMs after a
+    // host-pressure shrink so immediate refills do not undo the release (inspired by
+    // gufo-org/gufo #2756, MIT). Hard-required pages remain unblocked.
+    void note_pressure_shrink(TimePoint now) noexcept {
+        const TimePoint until = now + std::chrono::milliseconds(kPressureShrinkPauseMs);
+        if (until > extras_after) extras_after = until;
+    }
 };
+
+// Idle host-pressure parked-slot relief (inspired by gufo-org/gufo #2756, MIT):
+// when the server is idle, below its MemAvailable pressure threshold, not inside an explicit
+// force_now make_room call, and all slabs beyond 1 are pinned by parked prefix slots, evict
+// LRU parked slots (excluding any vision_waiting_prefixes) until a slab becomes unmappable.
+constexpr bool should_evict_idle_parked_under_pressure(
+    bool idle,
+    bool under_pressure,
+    bool force_now,
+    bool slabs_empty,
+    int mapped_slabs,
+    size_t parked_count
+) noexcept {
+    return idle && under_pressure && !force_now && slabs_empty && mapped_slabs > 1 && parked_count > 0u;
+}
 
 // Asks for `soft` free pages and the headroom, then for less, at least for `hard`. try_grow(target_free, headroom, grew)
 // notes its result in `pace` and returns false after a fatal error, and so does this function.
