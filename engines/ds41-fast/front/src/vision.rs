@@ -34,8 +34,19 @@ pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
+/// Global budget (in KiB) for concurrently decoded image pixel buffers across all
+/// requests (inspired by christopherowen/spark-ds41f commit 28f5234b, Apache-2.0):
+/// 256 MiB. Small/medium images decode concurrently up to `MAX_CONCURRENT_IMAGE_DECODES`;
+/// two huge images serialize instead of doubling peak RSS; a single image exceeding the
+/// budget runs exclusively while no other image is decoded.
+pub const DECODED_IMAGE_BUDGET_KIB: usize = 256 << 10;
 /// What all decoders together take for a moment, whatever the format: 568 MiB. What goes above the default limits leaves them room.
 pub const DECODING_BYTES: usize = MAX_CONCURRENT_IMAGE_DECODES * (DECODE_MEM_BUDGET + 3 * MAX_IMAGE_PIXELS as usize);
+
+/// Thresholds for returning freed large Vision buffers to Linux via glibc `malloc_trim(0)`.
+const HEAP_TRIM_SINGLE_MIN_BYTES: usize = 4 << 20;
+const HEAP_TRIM_BATCH_BYTES: usize = 16 << 20;
+const HEAP_TRIM_MIN_INTERVAL_MS: u64 = 100;
 
 extern "C" {
     fn ds41_img_info(
@@ -89,6 +100,159 @@ static DECODERS: DecodeSemaphore = DecodeSemaphore { places: MAX_CONCURRENT_IMAG
 /// Places for a look into the feature cache, which needs the whole file for a moment. So a cached image does not wait for a
 /// decoder. Whoever gets a decoder at once keeps its place here meanwhile, so there are four more places than decoders.
 static LOOKS: DecodeSemaphore = DecodeSemaphore { places: MAX_CONCURRENT_IMAGE_DECODES + 4, active: Mutex::new(0), cv: Condvar::new() };
+
+/// Weighted global pixel-memory semaphore bounding total concurrently decoded images to
+/// `DECODED_IMAGE_BUDGET_KIB` (256 MiB). Always acquired AFTER `DECODERS` (strict hierarchy -> deadlock-free).
+struct DecodeMemBudget {
+    cap_kib: usize,
+    used_kib: Mutex<usize>,
+    cv: Condvar,
+}
+
+static DECODED_IMAGE_MEM: DecodeMemBudget = DecodeMemBudget {
+    cap_kib: DECODED_IMAGE_BUDGET_KIB,
+    used_kib: Mutex::new(0),
+    cv: Condvar::new(),
+};
+
+/// Estimated decoded working memory in KiB for an image of `width x height` pixels
+/// (at 4 bytes/pixel, clamped to `[1, DECODED_IMAGE_BUDGET_KIB]`).
+pub fn decoded_image_kib(width: u32, height: u32) -> usize {
+    let kib = (u64::from(width) * u64::from(height)).div_ceil(256);
+    kib.clamp(1, DECODED_IMAGE_BUDGET_KIB as u64) as usize
+}
+
+struct DecodeMemPermit<'a> {
+    budget: &'a DecodeMemBudget,
+    kib: usize,
+}
+
+impl DecodeMemBudget {
+    fn acquire_until(
+        &self,
+        kib: usize,
+        deadline: Option<std::time::Instant>,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<DecodeMemPermit<'_>, DecodeWaitError> {
+        let need = kib.clamp(1, self.cap_kib);
+        let check_abort = || -> Result<(), DecodeWaitError> {
+            if disconnected() {
+                return Err(DecodeWaitError::Disconnected);
+            }
+            if let Some(dl) = deadline {
+                if std::time::Instant::now() >= dl {
+                    return Err(DecodeWaitError::TimedOut);
+                }
+            }
+            Ok(())
+        };
+        check_abort()?;
+        let mut used = self.used_kib.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Err(err) = check_abort() {
+                if *used < self.cap_kib {
+                    self.cv.notify_all();
+                }
+                return Err(err);
+            }
+            if *used + need <= self.cap_kib {
+                *used += need;
+                return Ok(DecodeMemPermit { budget: self, kib: need });
+            }
+            let slice = std::time::Duration::from_millis(50);
+            let slice = deadline.map_or(slice, |dl| dl.saturating_duration_since(std::time::Instant::now()).min(slice));
+            used = self.cv.wait_timeout(used, slice).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    fn release(&self, kib: usize) {
+        let mut used = self.used_kib.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(kib);
+        self.cv.notify_all();
+    }
+}
+
+impl Drop for DecodeMemPermit<'_> {
+    fn drop(&mut self) {
+        self.budget.release(self.kib);
+    }
+}
+
+struct HeapTrimState {
+    pending_bytes: AtomicUsize,
+    trim_calls: AtomicUsize,
+    last_trim: Mutex<Option<std::time::Instant>>,
+}
+
+static VISION_HEAP_TRIM: HeapTrimState = HeapTrimState {
+    pending_bytes: AtomicUsize::new(0),
+    trim_calls: AtomicUsize::new(0),
+    last_trim: Mutex::new(None),
+};
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn malloc_trim(pad: usize) -> c_int;
+}
+
+/// Returns freed large image buffers (`rgb`, `padded`, `patches_f32`) back to the OS heap
+/// via glibc `malloc_trim(0)` on Linux (inspired by spark-ds41f commit 28f5234b, Apache-2.0),
+/// preventing glibc heap retention from starving GB10 UMA `MemAvailable` after large image bursts.
+fn reclaim_vision_host_heap_in(
+    state: &HeapTrimState,
+    freed_bytes: usize,
+    now: std::time::Instant,
+    do_trim: impl FnOnce(),
+) -> bool {
+    if freed_bytes < HEAP_TRIM_SINGLE_MIN_BYTES {
+        return false;
+    }
+    let prev = state.pending_bytes.fetch_add(freed_bytes, Ordering::AcqRel);
+    if prev.saturating_add(freed_bytes) < HEAP_TRIM_BATCH_BYTES {
+        return false;
+    }
+    let mut last = state.last_trim.lock().unwrap_or_else(|e| e.into_inner());
+    let min_gap = std::time::Duration::from_millis(HEAP_TRIM_MIN_INTERVAL_MS);
+    if last.is_some_and(|t| now.saturating_duration_since(t) < min_gap) {
+        return false;
+    }
+    // Re-check accumulated bytes under lock so two concurrent threads only trim once.
+    if state.pending_bytes.load(Ordering::Acquire) < HEAP_TRIM_BATCH_BYTES {
+        return false;
+    }
+    state.pending_bytes.store(0, Ordering::Release);
+    *last = Some(now);
+    drop(last);
+    do_trim();
+    state.trim_calls.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn reclaim_vision_host_heap(freed_bytes: usize) {
+    let _ = reclaim_vision_host_heap_in(
+        &VISION_HEAP_TRIM,
+        freed_bytes,
+        std::time::Instant::now(),
+        || {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = malloc_trim(0);
+            }
+        },
+    );
+}
+
+/// Local LIFO guard declared BEFORE large temporary pixel buffers (`rgb`, `padded`) so it
+/// drops AFTER them on every normal or error exit and returns freed arenas via `malloc_trim(0)`.
+struct HeapTrimOnDrop(usize);
+
+impl Drop for HeapTrimOnDrop {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            reclaim_vision_host_heap(self.0);
+        }
+    }
+}
 
 struct DecodePermit(&'static DecodeSemaphore);
 
@@ -314,8 +478,12 @@ impl VisionHostReservation {
 impl Drop for VisionHostGuard<'_> {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+            let bytes = self.bytes;
+            self.counter.fetch_sub(bytes, Ordering::AcqRel);
             self.bytes = 0;
+            if std::ptr::eq(self.counter, &OUTSTANDING_HOST_PATCH_BYTES) {
+                reclaim_vision_host_heap(bytes);
+            }
         }
     }
 }
@@ -665,7 +833,7 @@ impl<'a> Preparing<'a> {
 pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
     if !cache.is_active() {
         let decoder = request.place(&DECODERS)?;
-        return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder);
+        return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder, request.disconnected);
     }
     let look = request.place(&LOOKS)?;
     let raw = look.file(base64)?;
@@ -690,7 +858,7 @@ pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Prepari
                     (decoder.file(base64)?, decoder)
                 }
             };
-            let mut img = prepare_image_from_bytes_with_permit(raw, decoder)?;
+            let mut img = prepare_image_from_bytes_with_permit(raw, decoder, request.disconnected)?;
             img.source_id = id;
             Ok(img)
         }
@@ -1628,7 +1796,7 @@ fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w:
 /// Full end-to-end preprocessing from raw PNG/JPEG/WebP bytes to `PreparedImage`.
 #[cfg(test)]
 pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
-    prepare_image_from_bytes_with_permit(raw.to_vec(), DecodePermit::acquire_until(None, &|| false).unwrap())
+    prepare_image_from_bytes_with_permit(raw.to_vec(), DecodePermit::acquire_until(None, &|| false).unwrap(), &|| false)
 }
 
 fn check_resolve_budget(
@@ -1665,7 +1833,16 @@ fn prepare_image_from_bytes_until(
             ffi::DS41_ERR_INVALID_ARG
         })
     };
+    let (hdr_w, hdr_h) = image_size(raw).map_err(map_err)?;
+    let mem_permit = DECODED_IMAGE_MEM
+        .acquire_until(decoded_image_kib(hdr_w, hdr_h), deadline, disconnected)
+        .map_err(|e| match e {
+            DecodeWaitError::TimedOut => SubmitResolveError::TimedOut,
+            DecodeWaitError::Disconnected => SubmitResolveError::Disconnected,
+        })?;
+    let mut trim_guard = HeapTrimOnDrop(0);
     let (w, h, rgb) = decode_image_rgb(raw).map_err(map_err)?;
+    trim_guard.0 = trim_guard.0.saturating_add(rgb.capacity());
     check_resolve_budget(deadline, disconnected)?;
     let plan = plan_image_grid_1214(w, h).map_err(map_err)?;
     let patch_bytes = (plan.n_vit_h as usize)
@@ -1680,10 +1857,13 @@ fn prepare_image_from_bytes_until(
         }
     };
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
+    trim_guard.0 = trim_guard.0.saturating_add(padded.capacity());
     drop(rgb);
+    drop(mem_permit);
     drop(decode_permit);
     check_resolve_budget(deadline, disconnected)?;
     let patches_f32 = pack_patches_f32(&padded, plan.best_width, plan.best_height, plan.n_vit_h, plan.n_vit_w);
+    drop(padded);
     Ok(PreparedImage {
         patches_f32,
         n_vit_h: plan.n_vit_h,
@@ -1703,8 +1883,18 @@ fn prepare_image_from_bytes_until(
     })
 }
 
-fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermit) -> Result<PreparedImage, String> {
+fn prepare_image_from_bytes_with_permit(
+    raw: Vec<u8>,
+    decode_permit: DecodePermit,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<PreparedImage, String> {
+    let (hdr_w, hdr_h) = image_size(&raw)?;
+    let mem_permit = DECODED_IMAGE_MEM
+        .acquire_until(decoded_image_kib(hdr_w, hdr_h), None, disconnected)
+        .map_err(|_| "client disconnected".to_string())?;
+    let mut trim_guard = HeapTrimOnDrop(0);
     let (w, h, rgb) = decode_image_rgb(&raw)?;
+    trim_guard.0 = trim_guard.0.saturating_add(rgb.capacity());
     let plan = plan_image_grid_1214(w, h)?;
     let patch_bytes = (plan.n_vit_h as usize)
         .checked_mul(plan.n_vit_w as usize)
@@ -1712,14 +1902,19 @@ fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermi
         .and_then(|e| e.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| "patch buffer size overflow".to_string())?;
     let Ok(host_reservation) = VisionHostReservation::try_reserve(patch_bytes) else {
+        drop(rgb);
+        drop(mem_permit);
         // No room now: treated like an image seen before, so submit_resolving_with sees all that the request needs.
         return PreparedImage::from_grid(plan.grid(), [0; 32], None, raw);
     };
     drop(raw);
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
+    trim_guard.0 = trim_guard.0.saturating_add(padded.capacity());
     drop(rgb);
+    drop(mem_permit);
     drop(decode_permit);
     let patches_f32 = pack_patches_f32(&padded, plan.best_width, plan.best_height, plan.n_vit_h, plan.n_vit_w);
+    drop(padded);
     Ok(PreparedImage {
         patches_f32,
         n_vit_h: plan.n_vit_h,
@@ -2368,5 +2563,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decoded_image_budget_bounds_concurrency_and_honors_abort() {
+        assert_eq!(decoded_image_kib(1, 1), 1);
+        assert_eq!(decoded_image_kib(1024, 768), 3 << 10);
+        assert_eq!(decoded_image_kib(8000, 4000), 125_000);
+        assert_eq!(decoded_image_kib(8000, 6000), 187_500);
+        assert_eq!(decoded_image_kib(12_000, 11_000), DECODED_IMAGE_BUDGET_KIB);
+        assert_eq!(decoded_image_kib(u32::MAX, u32::MAX), DECODED_IMAGE_BUDGET_KIB);
+
+        let budget = DecodeMemBudget {
+            cap_kib: DECODED_IMAGE_BUDGET_KIB,
+            used_kib: Mutex::new(0),
+            cv: Condvar::new(),
+        };
+        // Two 125,000 KiB images fit together inside 256 MiB (262,144 KiB), leaving 12,144 KiB.
+        let p1 = budget.acquire_until(125_000, None, &|| false).unwrap();
+        let p2 = budget.acquire_until(125_000, None, &|| false).unwrap();
+        assert_eq!(*budget.used_kib.lock().unwrap(), 250_000);
+        // A third 13,000 KiB image exceeds 262,144 KiB -> honors timeout and disconnect cleanly.
+        assert!(matches!(
+            budget.acquire_until(13_000, Some(Instant::now() + Duration::from_millis(20)), &|| false),
+            Err(DecodeWaitError::TimedOut)
+        ));
+        assert!(matches!(
+            budget.acquire_until(13_000, None, &|| true),
+            Err(DecodeWaitError::Disconnected)
+        ));
+        // An exact-fit 12,144 KiB image fits immediately; 1 more KiB times out.
+        let p3 = budget.acquire_until(DECODED_IMAGE_BUDGET_KIB - 250_000, None, &|| false).unwrap();
+        assert_eq!(*budget.used_kib.lock().unwrap(), DECODED_IMAGE_BUDGET_KIB);
+        assert!(matches!(
+            budget.acquire_until(1, Some(Instant::now() + Duration::from_millis(20)), &|| false),
+            Err(DecodeWaitError::TimedOut)
+        ));
+        drop(p3);
+        drop(p1);
+        drop(p2);
+        assert_eq!(*budget.used_kib.lock().unwrap(), 0);
+
+        // An oversized request (> cap) clamps to cap and runs exclusively until dropped.
+        let huge = budget.acquire_until(DECODED_IMAGE_BUDGET_KIB * 2, None, &|| false).unwrap();
+        assert_eq!(*budget.used_kib.lock().unwrap(), DECODED_IMAGE_BUDGET_KIB);
+        assert!(matches!(
+            budget.acquire_until(1, Some(Instant::now() + Duration::from_millis(20)), &|| false),
+            Err(DecodeWaitError::TimedOut)
+        ));
+        drop(huge);
+        assert_eq!(*budget.used_kib.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn vision_heap_trim_batches_and_rate_limits() {
+        let state = HeapTrimState {
+            pending_bytes: AtomicUsize::new(0),
+            trim_calls: AtomicUsize::new(0),
+            last_trim: Mutex::new(None),
+        };
+        let t0 = Instant::now();
+        let mut trims = 0usize;
+
+        // Small drops (< 4 MiB) never accumulate or trim.
+        assert!(!reclaim_vision_host_heap_in(&state, 2 << 20, t0, || trims += 1));
+        assert_eq!(state.pending_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(trims, 0);
+
+        // Three 5 MiB drops (15 MiB < 16 MiB) accumulate without trimming yet.
+        for _ in 0..3 {
+            assert!(!reclaim_vision_host_heap_in(&state, 5 << 20, t0, || trims += 1));
+        }
+        assert_eq!(state.pending_bytes.load(Ordering::Acquire), 15 << 20);
+        assert_eq!(trims, 0);
+
+        // Crossing 16 MiB triggers exactly one trim and clears pending_bytes.
+        assert!(reclaim_vision_host_heap_in(&state, 4 << 20, t0, || trims += 1));
+        assert_eq!(trims, 1);
+        assert_eq!(state.pending_bytes.load(Ordering::Acquire), 0);
+
+        // Another 20 MiB drop 20 ms later is rate-limited (< 100 ms), then fires at +100 ms.
+        assert!(!reclaim_vision_host_heap_in(&state, 20 << 20, t0 + Duration::from_millis(20), || trims += 1));
+        assert_eq!(trims, 1);
+        assert!(reclaim_vision_host_heap_in(&state, 4 << 20, t0 + Duration::from_millis(100), || trims += 1));
+        assert_eq!(trims, 2);
+        assert_eq!(state.trim_calls.load(Ordering::Acquire), 2);
     }
 }
