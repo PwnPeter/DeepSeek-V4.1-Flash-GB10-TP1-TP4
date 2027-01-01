@@ -45,28 +45,64 @@ __global__ void rt_lm_head_local_argmax_kernel(
     int32_t best_id = vocab_offset;
     bool bad = false; // any NaN/Inf logit in this row (numerical quarantine)
     if (hidden != nullptr) {
+        const __nv_bfloat16* h_row = hidden + static_cast<size_t>(m) * kHiddenSize;
         bool nonzero = false;
-        for (int k = tid; k < kHiddenSize; k += blockDim.x) nonzero |= __bfloat162float(hidden[static_cast<size_t>(m) * kHiddenSize + k]) != 0.0f;
+        if (((reinterpret_cast<uintptr_t>(h_row) & 15u) == 0u) && ((kHiddenSize & 7) == 0)) {
+            const uint4* h_u4 = reinterpret_cast<const uint4*>(h_row);
+            const int k8 = kHiddenSize >> 3;
+            for (int k = tid; k < k8; k += static_cast<int>(blockDim.x)) {
+                const uint4 xv = ds41::prim::ld_global_cs_u4(h_u4 + k);
+                nonzero |= (((xv.x | xv.y | xv.z | xv.w) & 0x7FFF7FFFu) != 0u);
+            }
+        } else {
+            for (int k = tid; k < kHiddenSize; k += static_cast<int>(blockDim.x)) {
+                nonzero |= (__bfloat162float(h_row[k]) != 0.0f);
+            }
+        }
         bad = __syncthreads_or(nonzero ? 1 : 0) == 0;
     }
     if (greedy) {
-        for (int v = tid; v < V_local; v += blockDim.x) {
-            float lv = row[v];
+        auto update_greedy = [&](float lv, int32_t gid) {
             bad |= !isfinite(lv);
-            int32_t gid = vocab_offset + v;
             if constexpr (HasGrammarMask) {
                 if (row_mask != nullptr) {
                     const uint32_t u = static_cast<uint32_t>(gid);
                     const uint32_t w = u >> 5;
                     if (gid < 0 || w >= mask_words || (((row_mask[w] >> (u & 31u)) & 1u) == 0u)) {
-                        continue;
+                        return;
                     }
                 }
             }
-            double l = isfinite(lv) ? static_cast<double>(lv) : -1e300;
+            const double l = isfinite(lv) ? static_cast<double>(lv) : -1e300;
             if (l > best_s || (l == best_s && gid < best_id)) {
                 best_s = l;
                 best_id = gid;
+            }
+        };
+        const uintptr_t row_addr = reinterpret_cast<uintptr_t>(row);
+        if ((row_addr & 3u) == 0u && V_local >= 4) {
+            const int head = ((row_addr & 15u) == 0u) ? 0 : static_cast<int>((16u - (row_addr & 15u)) >> 2);
+            const int head_end = (head < V_local) ? head : V_local;
+            for (int v = tid; v < head_end; v += static_cast<int>(blockDim.x)) {
+                update_greedy(row[v], vocab_offset + v);
+            }
+            const int vec_n = (V_local - head_end) >> 2;
+            const float* vec_base = row + head_end;
+            for (int vi = tid; vi < vec_n; vi += static_cast<int>(blockDim.x)) {
+                const int v0 = head_end + (vi << 2);
+                const float4 fv = ds41::prim::ld_global_cs_f4(vec_base + (vi << 2));
+                update_greedy(fv.x, vocab_offset + v0 + 0);
+                update_greedy(fv.y, vocab_offset + v0 + 1);
+                update_greedy(fv.z, vocab_offset + v0 + 2);
+                update_greedy(fv.w, vocab_offset + v0 + 3);
+            }
+            const int tail_start = head_end + (vec_n << 2);
+            for (int v = tail_start + tid; v < V_local; v += static_cast<int>(blockDim.x)) {
+                update_greedy(row[v], vocab_offset + v);
+            }
+        } else {
+            for (int v = tid; v < V_local; v += static_cast<int>(blockDim.x)) {
+                update_greedy(row[v], vocab_offset + v);
             }
         }
     } else {
@@ -92,20 +128,41 @@ __global__ void rt_lm_head_local_argmax_kernel(
     }
     if (bad) best_s = ds41::numeric_guard::fault_score(); // wins every max reduction below
 
-    __shared__ double sm_s[256];
-    __shared__ int32_t sm_id[256];
-    sm_s[tid] = best_s;
-    sm_id[tid] = best_id;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int num_warps = static_cast<int>(blockDim.x + 31u) >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const double os = __shfl_xor_sync(0xFFFFFFFFu, best_s, off);
+        const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);
+        if (os > best_s || (os == best_s && oid < best_id)) {
+            best_s = os;
+            best_id = oid;
+        }
+    }
+    __shared__ double sm_s[32];
+    __shared__ int32_t sm_id[32];
+    if (lane == 0) {
+        sm_s[warp] = best_s;
+        sm_id[warp] = best_id;
+    }
     __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            if (sm_s[tid + st] > sm_s[tid] ||
-                (sm_s[tid + st] == sm_s[tid] && sm_id[tid + st] < sm_id[tid])) {
-                sm_s[tid] = sm_s[tid + st];
-                sm_id[tid] = sm_id[tid + st];
+    if (warp == 0) {
+        double ws = (lane < num_warps) ? sm_s[lane] : -CUDART_INF;
+        int32_t wid = (lane < num_warps) ? sm_id[lane] : vocab_offset;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const double os = __shfl_xor_sync(0xFFFFFFFFu, ws, off);
+            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, wid, off);
+            if (os > ws || (os == ws && oid < wid)) {
+                ws = os;
+                wid = oid;
             }
         }
-        __syncthreads();
+        if (lane == 0) {
+            sm_s[0] = ws;
+            sm_id[0] = wid;
+        }
     }
     if (tid == 0) {
         out_best_score[m] = sm_s[0];
@@ -182,6 +239,28 @@ __global__ void rt_row_fault_kernel(
     if (tid == 0) out_fault[m] = (any_bad != 0 || any_nonzero == 0) ? 1u : 0u;
 }
 
+// Helper: 128-bit streaming (`ld.global.cs.v4.f32`) non-finite scan over a row of FP32 logits.
+__device__ __forceinline__ bool rt_row_has_nonfinite_f4(const float* __restrict__ row, int V, int tid, int stride) {
+    bool bad = false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(row);
+    if ((addr & 3u) == 0u && V >= 4) {
+        const int head = ((addr & 15u) == 0u) ? 0 : static_cast<int>((16u - (addr & 15u)) >> 2);
+        const int head_end = (head < V) ? head : V;
+        for (int v = tid; v < head_end; v += stride) bad |= !isfinite(row[v]);
+        const int vec_n = (V - head_end) >> 2;
+        const float* vec_base = row + head_end;
+        for (int vi = tid; vi < vec_n; vi += stride) {
+            const float4 fv = ds41::prim::ld_global_cs_f4(vec_base + (vi << 2));
+            bad |= (!isfinite(fv.x) | !isfinite(fv.y) | !isfinite(fv.z) | !isfinite(fv.w));
+        }
+        const int tail_start = head_end + (vec_n << 2);
+        for (int v = tail_start + tid; v < V; v += stride) bad |= !isfinite(row[v]);
+    } else {
+        for (int v = tid; v < V; v += stride) bad |= !isfinite(row[v]);
+    }
+    return bad;
+}
+
 // Prompt-logprobs logit check: out_fault[m] = 1 when any FP32 local logit in row m is NaN/Inf.
 __global__ void rt_logits_nonfinite_kernel(
     const float* __restrict__ logits, // [M, V]
@@ -192,10 +271,7 @@ __global__ void rt_logits_nonfinite_kernel(
     if (m >= M) return;
     const int tid = static_cast<int>(threadIdx.x);
     const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
-    bool bad = false;
-    for (int v = tid; v < V; v += static_cast<int>(blockDim.x)) {
-        bad |= !isfinite(row[v]);
-    }
+    const bool bad = rt_row_has_nonfinite_f4(row, V, tid, static_cast<int>(blockDim.x));
     const int any_bad = __syncthreads_or(bad ? 1 : 0);
     if (tid == 0) out_fault[m] = (any_bad != 0) ? 1u : 0u;
 }
@@ -210,10 +286,7 @@ __global__ void rt_logits_fault_or_kernel(
     if (m >= M) return;
     const int tid = static_cast<int>(threadIdx.x); // 256 threads
     const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V_local);
-    bool bad = false;
-    for (int v = tid; v < V_local; v += static_cast<int>(blockDim.x)) {
-        bad |= !isfinite(row[v]);
-    }
+    const bool bad = rt_row_has_nonfinite_f4(row, V_local, tid, static_cast<int>(blockDim.x));
     if (__syncthreads_or(bad ? 1 : 0) != 0 && tid == 0) {
         out_fault[m] = 1u;
     }
@@ -233,10 +306,7 @@ __global__ void rt_logits_fault_or_slot_kernel(
     if (j >= K || ((row_mask >> j) & 1u) == 0u) return;
     const int tid = static_cast<int>(threadIdx.x); // 256 threads
     const float* row = logits + static_cast<size_t>(src_row_off + j) * static_cast<size_t>(V_local);
-    bool bad = false;
-    for (int v = tid; v < V_local; v += static_cast<int>(blockDim.x)) {
-        bad |= !isfinite(row[v]);
-    }
+    const bool bad = rt_row_has_nonfinite_f4(row, V_local, tid, static_cast<int>(blockDim.x));
     if (__syncthreads_or(bad ? 1 : 0) != 0 && tid == 0) {
         out_fault[dst_row_off + j] = 1u;
     }
@@ -1060,8 +1130,8 @@ __global__ void rt_cert_int8_rescore_part_wide_kernel(
                 const uint32_t a2 = need_r0 ? __ldg(x_r0_u32 + off1) : 0u;
                 const uint32_t a1 = need_r1 ? __ldg(x_r1_u32 + off0) : 0u;
                 const uint32_t a3 = need_r1 ? __ldg(x_r1_u32 + off1) : 0u;
-                const uint32_t b0 = (g == 0) ? __ldg(w_u32 + off0) : 0u;
-                const uint32_t b1 = (g == 0) ? __ldg(w_u32 + off1) : 0u;
+                const uint32_t b0 = (g == 0) ? ds41::prim::ld_global_cs_u32(w_u32 + off0) : 0u;
+                const uint32_t b1 = (g == 0) ? ds41::prim::ld_global_cs_u32(w_u32 + off1) : 0u;
                 dev_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             }
             if (t == 0) {
@@ -1182,8 +1252,8 @@ __global__ void rt_cert_int8_rescore_part_m96_kernel(
                 const uint32_t a2 = need_r0 ? __ldg(x_r0_u32 + off1) : 0u;
                 const uint32_t a1 = need_r1 ? __ldg(x_r1_u32 + off0) : 0u;
                 const uint32_t a3 = need_r1 ? __ldg(x_r1_u32 + off1) : 0u;
-                const uint32_t b0 = (g == 0) ? __ldg(w_u32 + off0) : 0u;
-                const uint32_t b1 = (g == 0) ? __ldg(w_u32 + off1) : 0u;
+                const uint32_t b0 = (g == 0) ? ds41::prim::ld_global_cs_u32(w_u32 + off0) : 0u;
+                const uint32_t b1 = (g == 0) ? ds41::prim::ld_global_cs_u32(w_u32 + off1) : 0u;
                 dev_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             }
             if (t == 0) {

@@ -5,6 +5,9 @@
 // ============================================================================
 // 1. Embedding Lookup + 4-Stream mHC Init
 // ============================================================================
+// BUILD walks contiguous vocabulary rows once at init. LOOKUP gathers only the
+// projection outputs. The pre-mix consumed by RMSNorm stays [1, 0, 0, 0].
+template <bool LOOKUP = false, bool BUILD = false>
 __global__ void rt_embed_mhc_init_kernel(
     const int32_t* __restrict__ token_ids,
     const void* __restrict__ embed_w,
@@ -12,8 +15,12 @@ __global__ void rt_embed_mhc_init_kernel(
     __nv_bfloat16* __restrict__ h4_out, // [M, 4, H]
     float* __restrict__ pre_mix_out,    // [M, 4]
     int M, int H, int vocab_size,
-    int32_t* topk_count = nullptr, int32_t* candidate_count = nullptr
+    int32_t* topk_count = nullptr, int32_t* candidate_count = nullptr,
+    const float* __restrict__ first = nullptr,
+    float* __restrict__ pre = nullptr, float* __restrict__ post = nullptr,
+    float* __restrict__ comb = nullptr
 ) {
+    static_assert(!(BUILD && LOOKUP));
     const int m = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (m >= M) return;
@@ -26,8 +33,15 @@ __global__ void rt_embed_mhc_init_kernel(
         pre_mix_out[m * 4 + 3] = 0.0f;
     }
     if (d >= H) return;
-    int tid = token_ids[m];
+    int tid = BUILD ? m : token_ids[m];
     if (tid < 0 || tid >= vocab_size) tid = 0;
+    if constexpr (LOOKUP) {
+        if (d < 4) {
+            pre[4 * m + d] = first[4 * tid + d];
+            post[4 * m + d] = first[4 * vocab_size + 4 * tid + d];
+        }
+        if (d < 16) comb[16 * m + d] = first[8 * vocab_size + 16 * tid + d];
+    }
     float v = dev_load_dense_elem(embed_w, embed_dtype, static_cast<size_t>(tid) * H + d);
     __nv_bfloat16 bv = __float2bfloat16(v);
     const size_t base = static_cast<size_t>(m) * 4 * H;
@@ -353,6 +367,35 @@ __global__ __launch_bounds__((SPLIT_K > 1 ? 128 : 256), (J_BLK * M_BLK <= 16 ? 4
 }
 
 #include "ds41_mhc_split40.cuh"
+
+// [V,4] pre | [V,4] post | [V,16] comb. Use the same FP64 sum of squares,
+// split-40 projection and fused Sinkhorn as batch-invariant decode. Reuse
+// idle forward buffers only during init, before any graph capture.
+inline cudaError_t rt_build_first_mhc(
+    const __nv_bfloat16* embed, int vocab, int capacity,
+    const float* fn, const float* scale, const float* base,
+    __nv_bfloat16* h4, float* pre_mix, float* rsqrt, float* scratch,
+    uint32_t* ctr, float* first, cudaStream_t stream
+) {
+    constexpr int H = kHiddenSize;
+    constexpr auto fp = ds41::pack::DTYPE_F32;
+    const int chunk = std::min(capacity, 128);
+    if (chunk <= 0) return cudaErrorInvalidValue;
+    for (int i = 0; i < vocab; i += chunk) {
+        const int M = std::min(vocab - i, chunk);
+        rt_embed_mhc_init_kernel<false, true><<<dim3(H / 256, M), 256, 0, stream>>>(
+            nullptr, embed + static_cast<size_t>(i) * H, ds41::pack::DTYPE_BF16,
+            h4, pre_mix, M, H, M);
+        rt_mhc_rsqrt_kernel<<<M, 256, 0, stream>>>(h4, rsqrt, M, 4 * H, kRmsNormEps);
+        rt_mhc_project_hilo_tc_split40_kernel<8, true><<<dim3(3, 1, 40), 256, 0, stream>>>(
+            h4, fn, scratch, M, H, ctr, rsqrt, scale, fp, base, fp,
+            first + 4 * i, first + 4 * vocab + 4 * i, first + 8 * vocab + 16 * i);
+        const auto err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+    }
+    return cudaSuccess;
+}
+
 #include "ds41_mhc_sharded.cuh"
 #define DS41_P41A_SPLIT40_IMPL
 #include "ds41_mhc_behind_ar.hpp"

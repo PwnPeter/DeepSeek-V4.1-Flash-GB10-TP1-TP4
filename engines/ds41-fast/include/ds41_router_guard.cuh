@@ -213,6 +213,11 @@ __device__ inline void report_ring_row() {
     if (f != nullptr && *const_cast<const volatile uint32_t*>(f) == 0u) atomicCAS_system(f, 0u, kBadRowFault);
 }
 
+__device__ inline bool ring_faulted() {
+    const uint32_t* const f = g_ring_fault;
+    return f != nullptr && *const_cast<const volatile uint32_t*>(f) != 0u;
+}
+
 // Expert `slot` of row `row`. `ids` are its six experts in the packed row, 16-byte aligned: 24 bytes of one sector.
 __device__ __forceinline__ int32_t ring_row_expert(const int32_t* ids, int row, int slot, bool& ok) {
     const uint4 a = __ldg(reinterpret_cast<const uint4*>(ids));

@@ -63,6 +63,9 @@ inline constexpr int kPdlMaxM = 16;
 // (USE_PDL stays strictly M <= 16; larger M uses USE_PDL=false, 0-ULP bit-exact). The one exception is
 // `pre_start` of launch_ring_unpack_bf16ag_fused_mhc_epilogue, off by default.
 inline constexpr int kFusedEpilogueMaxM     = ds41::kMaxVerifyRows; // 192
+inline constexpr int kFusedEpilogueWideMaxM = 512; // 1-CTA/row wide ordinary decode ceiling (0 B extra VRAM; USE_PDL=false for M>16)
+static_assert(kFusedEpilogueWideMaxM >= kFusedEpilogueMaxM && kFusedEpilogueWideMaxM <= 512,
+              "Wide fused epilogue ceiling must cover [kFusedEpilogueMaxM, 512]");
 inline constexpr int kFusedEpilogueMctaMaxM = 28; // GB10 silicon-verified: mcta<5> wins M=13..28 (-0.82..-1.00ms), 1-CTA wins M=29..96 (-0.66..-1.48ms)!
 // Rows of PdlEpilogueScratch. Only the multi-CTA kernels (M <= kFusedEpilogueMctaMaxM) index it. The
 // 1-CTA-per-row kernels keep every partial in their own shared memory, so their row count is free.
@@ -85,9 +88,23 @@ inline int parse_fused_epilogue_max_m(const char* v) noexcept {
     return static_cast<int>(x);
 }
 
+inline bool parse_fused_epilogue_max_m_explicit(const char* v) noexcept {
+    if (!v || !*v) return false;
+    char* end = nullptr;
+    (void)std::strtol(v, &end, 10);
+    if (!end || end == v) return false;
+    while (*end == ' ' || *end == '\t') ++end;
+    return *end == '\0';
+}
+
 inline int fused_epilogue_max_m_env() noexcept {
     static const int lim = parse_fused_epilogue_max_m(std::getenv("DS41_FUSED_EPILOGUE_MAX_M"));
     return lim;
+}
+
+inline bool fused_epilogue_max_m_env_explicit() noexcept {
+    static const bool ex = parse_fused_epilogue_max_m_explicit(std::getenv("DS41_FUSED_EPILOGUE_MAX_M"));
+    return ex;
 }
 
 inline bool fused_epilogue_enabled_for_m(int M, int max_m_override = -1) noexcept {
@@ -95,6 +112,25 @@ inline bool fused_epilogue_enabled_for_m(int M, int max_m_override = -1) noexcep
         ? ((max_m_override > kFusedEpilogueMaxM) ? kFusedEpilogueMaxM : max_m_override)
         : fused_epilogue_max_m_env();
     return M >= 1 && M <= lim;
+}
+
+// Wide 1-CTA-per-row fused Ring-mHC epilogue gate for Active-128 TP4 BINV ordinary decode:
+//   - M <= 192: identical to fused_epilogue_enabled_for_m(M).
+//   - M in (192, min(wide_cap, 512)]: enabled ONLY when wide_cap > 192 AND DS41_FUSED_EPILOGUE_MAX_M
+//     was NOT explicitly specified (so explicit =0, =96, or =192 overrides always win).
+//   - M > kFusedEpilogueMctaMaxM (28) always runs the zero-workspace 1-CTA/row kernel with USE_PDL=false.
+inline bool fused_epilogue_enabled_for_m_wide(
+    int M, int wide_cap, int env_lim = -1, int env_explicit_ov = -1
+) noexcept {
+    const int lim = (env_lim >= 0) ? env_lim : fused_epilogue_max_m_env();
+    const bool is_explicit = (env_explicit_ov >= 0)
+        ? (env_explicit_ov != 0)
+        : fused_epilogue_max_m_env_explicit();
+    if (M < 1) return false;
+    if (M <= lim) return true;
+    if (is_explicit || lim < kFusedEpilogueMaxM || wide_cap <= kFusedEpilogueMaxM) return false;
+    const int eff_wide = (wide_cap < kFusedEpilogueWideMaxM) ? wide_cap : kFusedEpilogueWideMaxM;
+    return M <= eff_wide;
 }
 
 // Blackwell sm_121a Target LM Head PDL chain (M <= 16, 0-ULP bit-exact!).

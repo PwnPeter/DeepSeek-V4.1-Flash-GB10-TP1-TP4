@@ -87,6 +87,45 @@ DS41_PRIM uint4 ld_global_nc_u4(const void* ptr) {
     return v;
 }
 
+// Zero-register streaming (cache-streaming / L2 evict-first) global load primitives.
+// Uses `.cs` (evict-first) without allocating any 64-bit L2::cache_hint policy register,
+// preventing L2 cache thrashing on cold streamed weights/logits with 0 added register pressure.
+DS41_PRIM uint4 ld_global_cs_u4(const void* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
+DS41_PRIM float4 ld_global_cs_f4(const void* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    float4 v;
+    asm("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+        : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const float4*>(ptr);
+#endif
+}
+
+DS41_PRIM uint32_t ld_global_cs_u32(const void* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t v;
+    asm("ld.global.cs.u32 %0, [%1];"
+        : "=r"(v)
+        : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const uint32_t*>(ptr);
+#endif
+}
+
 DS41_PRIM void st_global_u4(void* ptr, uint4 v) {
     asm volatile("st.global.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");

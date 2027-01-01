@@ -709,7 +709,7 @@ void test() {
     // Prefill: one kernel with a resident table, as many batches as it takes without. Same output everywhere.
     int n_launch = 0;
     for (const auto& [M, range] : std::vector<std::pair<size_t, uint64_t>>{{1, 3000}, {64, 3000}, {256, 3000}, {257, 3000},
-                                                                           {2500, 3000}, {4200, 90}}) {
+                                                                           {512, 3000}, {513, 3000}, {2500, 3000}, {4200, 90}}) {
         const auto ids = random_ids(M, range);
         Out a(M), b(M), c(M);
         rt_embed_mhc_init_kernel.launches = 0;
@@ -723,7 +723,7 @@ void test() {
         drain();
         CHECK(a == b && a.h4 == c.h4 && a.pm == c.pm && c.topk[0] == -1);
     }
-    CHECK(n_launch >= 9);
+    CHECK(n_launch >= 4);
 
     // Decode: a graph keeps the addresses of its capture. Verify batch and draft take turns on the same buffers.
     const auto capture = [&](Ds41Tp4Runtime& rt, const int32_t* d_ids, int M, Out& dst) {

@@ -142,7 +142,7 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
     if (p32k_scratch_ready_) return true;
 
     const bool shape_ok =
-        (cfg_.max_batch_tokens == ds41::paired_32k::kFullChunkTokens) &&
+        (cfg_.max_batch_tokens == ds41::paired_32k::max_chunk1_tokens(cfg_.max_batch_tokens, sp_ranks())) &&
         (p32k_inter_rank_ > 0) && (p32k_shared_inter_max_ > 0) &&
         p32k_w2_smem_ready_ &&
         static_cast<bool>(comm_.allgather_host_small);

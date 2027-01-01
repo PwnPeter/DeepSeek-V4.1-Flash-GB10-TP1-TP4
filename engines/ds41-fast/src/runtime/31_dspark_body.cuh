@@ -326,7 +326,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 d_o_local_, pos_cur, freqs32, d_act_fp8_, d_act_scale_, M_cur, H_local, stream_);
             const int group_base = tp_shard.group_off(lw.attn_sharded_in_pack);
             const int wob_col_off = tp_shard.wo_b_col_off(lw.wo_b.cols);
-            const int p12_wo_max_m = p17f_on ? 128 : 32;
+            const int p12_wo_max_m = p17f_on ? ds41::kMaxVerifyRows : 32;
             const bool p12_dspark_wo_ok =
                 dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_cur >= 1 && M_cur <= p12_wo_max_m) &&
                 (lw.wo_a.cols == 4096) && ((kOLoraRank & 31) == 0) && ((o_mid_local_dim & 31) == 0) &&

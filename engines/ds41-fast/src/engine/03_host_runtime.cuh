@@ -34,11 +34,17 @@ public:
         }
         cap_ = count;
         size_ = count;
+        const auto ml = ds41::pinned_mlock::maybe_mlock_before_register(
+            ptr_, bytes, "PinnedHostBuf", /*read_only=*/false);
+        is_mlocked_ = ml.locked;
         return true;
     }
 
     void free_buf() noexcept {
         if (ptr_) {
+            if (is_mlocked_) {
+                ds41::pinned_mlock::best_effort_munlock_range(ptr_, cap_ * sizeof(T));
+            }
             if (is_cuda_pinned_) {
                 (void)cudaFreeHost(ptr_);
             } else {
@@ -50,6 +56,7 @@ public:
         cap_ = 0u;
         size_ = 0u;
         is_cuda_pinned_ = false;
+        is_mlocked_ = false;
     }
 
     void detach_without_free() noexcept {
@@ -58,6 +65,7 @@ public:
         cap_ = 0u;
         size_ = 0u;
         is_cuda_pinned_ = false;
+        is_mlocked_ = false;
     }
 
     void swap(PinnedHostBuf& o) noexcept {
@@ -66,6 +74,7 @@ public:
         std::swap(cap_, o.cap_);
         std::swap(size_, o.size_);
         std::swap(is_cuda_pinned_, o.is_cuda_pinned_);
+        std::swap(is_mlocked_, o.is_mlocked_);
     }
 
     T*       data() noexcept { return ptr_; }
@@ -81,6 +90,7 @@ private:
     size_t cap_ = 0u;
     size_t size_ = 0u;
     bool   is_cuda_pinned_ = false;
+    bool   is_mlocked_ = false;
 };
 
 // Persistent low-latency thread-safe worker pool (defined in include/ds41_host_worker_pool.hpp).

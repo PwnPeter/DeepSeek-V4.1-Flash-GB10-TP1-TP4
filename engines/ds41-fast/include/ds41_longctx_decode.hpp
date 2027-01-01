@@ -16,9 +16,9 @@ inline constexpr int kDecodeSeedKeys = 2048;
 inline constexpr int kDecodeMinScale = 95;
 
 // DS41_KV_SEARCH_ASIDE, the search for the 512 old tokens in fewer kernels (ds41_kv_search.cuh): 1 = front, 2 = back, 3 = both.
-// On by default with four nodes only: with fewer it is not measured.
+// On by default on resident multi-rank clusters (W in {3, 4}); off on W < 3.
 inline constexpr unsigned kv_search_mode(const char* env, int world_size) noexcept {
-    if (!env) return world_size == 4 ? 3u : 0u;
+    if (!env) return (world_size == 3 || world_size == 4) ? 3u : 0u;
     return env[0] >= '0' && env[0] <= '3' && !env[1] ? static_cast<unsigned>(env[0] - '0') : 0u;
 }
 

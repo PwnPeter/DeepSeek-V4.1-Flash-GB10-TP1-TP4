@@ -13,81 +13,81 @@
     <text x="783" y="32">Upstream / Peers</text>
   </g>
 
-  <!-- SECTION 1: 8-User Aggregate Code Decode (0..600 tok/s -> x=258..648, 0.65 px / tok/s) -->
+  <!-- SECTION 1: 8-User Aggregate Code Decode (0..600 tok/s -> x=254..632, 378/600 = 0.63 px / tok/s) -->
   <text x="28" y="86" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">MULTI-USER CODE DECODE (8 USERS &#183; 100% NATIVE &#183; QUIET 2.0 GHz CAP)</text>
   <g fill="none" stroke="#21262d" stroke-width="1" shape-rendering="crispEdges">
-    <path d="M258.5 96V294 M323.5 96V294 M388.5 96V294 M453.5 96V294 M518.5 96V294 M583.5 96V294 M648.5 96V294"/>
+    <path d="M254.5 96V294 M317.5 96V294 M380.5 96V294 M443.5 96V294 M506.5 96V294 M569.5 96V294 M632.5 96V294"/>
   </g>
-  <rect x="258" y="100" width="365.2" height="20" rx="4" fill="#3fb950"/>
-  <rect x="258" y="132" width="329.1" height="20" rx="4" fill="#6e7681"/>
-  <rect x="258" y="164" width="262.8" height="20" rx="4" fill="#58a6ff"/>
-  <rect x="258" y="196" width="248.6" height="20" rx="4" fill="#6e7681"/>
-  <rect x="258" y="228" width="135.9" height="20" rx="4" fill="#58a6ff"/>
-  <rect x="258" y="260" width="27.4" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="254" y="100" width="364.0" height="20" rx="4" fill="#3fb950"/>
+  <rect x="254" y="132" width="319.0" height="20" rx="4" fill="#6e7681"/>
+  <rect x="254" y="164" width="250.2" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="254" y="196" width="241.0" height="20" rx="4" fill="#6e7681"/>
+  <rect x="254" y="228" width="142.1" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="254" y="260" width="29.6" height="20" rx="4" fill="#58a6ff"/>
 
   <g font-size="12" font-weight="500" text-anchor="end">
-    <text x="246" y="114.5" fill="#f0f6fc">This Engine (TP4 Ring)</text>
-    <text x="246" y="146.5" fill="#c9d1d9">Upstream ds41-fast v0.21 (4&#215;)</text>
-    <text x="246" y="178.5" fill="#f0f6fc">This Engine (TP3 2-Cable)</text>
-    <text x="246" y="210.5" fill="#c9d1d9">tu95/sparking v0.4.1 (4&#215;)</text>
-    <text x="246" y="242.5" fill="#f0f6fc">This Engine (TP2 SSD)</text>
-    <text x="246" y="274.5" fill="#f0f6fc">This Engine (TP1 SSD)</text>
+    <text x="242" y="114.5" fill="#f0f6fc">This Engine (TP4 Ring)</text>
+    <text x="242" y="146.5" fill="#c9d1d9">Upstream ds41-fast (4&#215;)</text>
+    <text x="242" y="178.5" fill="#f0f6fc">This Engine (TP3 2-Cable)</text>
+    <text x="242" y="210.5" fill="#c9d1d9">tu95/sparking v0.4.2 (4&#215;)</text>
+    <text x="242" y="242.5" fill="#f0f6fc">This Engine (TP2 SSD)</text>
+    <text x="242" y="274.5" fill="#f0f6fc">This Engine (TP1 SSD)</text>
   </g>
   <g font-size="11.5" font-weight="500" paint-order="stroke" stroke="#0d1117" stroke-width="6" stroke-linejoin="round">
-    <text x="633" y="114.5"><tspan font-weight="600" fill="#f0f6fc">561.9 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2.0 GHz &#183; +11.0% vs upstream</tspan></text>
-    <text x="597" y="146.5"><tspan fill="#c9d1d9">506.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#8b949e">2.0 GHz &#183; same harness</tspan></text>
-    <text x="531" y="178.5"><tspan font-weight="600" fill="#f0f6fc">404.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; open 2-cable chain</tspan></text>
-    <text x="517" y="210.5"><tspan fill="#c9d1d9">382.5 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#8b949e">3.0 GHz lock &#183; Python 8&#215;</tspan></text>
-    <text x="404" y="242.5"><tspan font-weight="600" fill="#f0f6fc">209.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; 2&#215; NVMe offload</tspan></text>
-    <text x="295" y="274.5"><tspan font-weight="600" fill="#f0f6fc">42.2 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; C4 (30.7 C8, 1&#215; GB10)</tspan></text>
+    <text x="628" y="114.5"><tspan font-weight="600" fill="#f0f6fc">577.7 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2.0 GHz &#183; +14.1% vs upstream</tspan></text>
+    <text x="583" y="146.5"><tspan fill="#c9d1d9">506.3 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#8b949e">2.0 GHz &#183; same harness</tspan></text>
+    <text x="514" y="178.5"><tspan font-weight="600" fill="#f0f6fc">397.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; open 2-cable chain</tspan></text>
+    <text x="505" y="210.5"><tspan fill="#c9d1d9">382.5 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#8b949e">3.0 GHz lock &#183; Python 8&#215;</tspan></text>
+    <text x="406" y="242.5"><tspan font-weight="600" fill="#f0f6fc">225.5 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; +7.9% NVMe offload</tspan></text>
+    <text x="294" y="274.5"><tspan font-weight="600" fill="#f0f6fc">47.0 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; C4 (32.9 C8, +11.2%)</tspan></text>
   </g>
   <g font-size="10.5" fill="#6e7681" text-anchor="middle">
-    <text x="258" y="309">0</text>
-    <text x="323" y="309">100</text>
-    <text x="388" y="309">200</text>
-    <text x="453" y="309">300</text>
-    <text x="518" y="309">400</text>
-    <text x="583" y="309">500</text>
-    <text x="648" y="309">600 tok/s</text>
+    <text x="254" y="309">0</text>
+    <text x="317" y="309">100</text>
+    <text x="380" y="309">200</text>
+    <text x="443" y="309">300</text>
+    <text x="506" y="309">400</text>
+    <text x="569" y="309">500</text>
+    <text x="632" y="309">600 tok/s</text>
   </g>
 
   <line x1="28" y1="322.5" x2="892" y2="322.5" stroke="#21262d" stroke-width="1"/>
 
-  <!-- SECTION 2: Long-Context Prompt Prefill (~128K-139K, 0..18000 tok/s -> x=258..648, 390/18000 = 0.021667 px / tok/s) -->
+  <!-- SECTION 2: Long-Context Prompt Prefill (~128K-138.7K, 0..18000 tok/s -> x=254..632, 378/18000 = 0.021 px / tok/s) -->
   <text x="28" y="344" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">LONG-CONTEXT PROMPT PREFILL (~128K&#8211;138.7K &#183; SAME GB10 SILICON)</text>
   <g fill="none" stroke="#21262d" stroke-width="1" shape-rendering="crispEdges">
-    <path d="M258.5 354V552 M323.5 354V552 M388.5 354V552 M453.5 354V552 M518.5 354V552 M583.5 354V552 M648.5 354V552"/>
+    <path d="M254.5 354V552 M317.5 354V552 M380.5 354V552 M443.5 354V552 M506.5 354V552 M569.5 354V552 M632.5 354V552"/>
   </g>
-  <rect x="258" y="358" width="325.9" height="20" rx="4" fill="#3fb950"/>
-  <rect x="258" y="390" width="320.9" height="20" rx="4" fill="#6e7681"/>
-  <rect x="258" y="422" width="263.6" height="20" rx="4" fill="#58a6ff"/>
-  <rect x="258" y="454" width="159.6" height="20" rx="4" fill="#6e7681"/>
-  <rect x="258" y="486" width="156.2" height="20" rx="4" fill="#58a6ff"/>
-  <rect x="258" y="518" width="72.4" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="254" y="358" width="348.4" height="20" rx="4" fill="#6e7681"/>
+  <rect x="254" y="390" width="326.6" height="20" rx="4" fill="#3fb950"/>
+  <rect x="254" y="422" width="311.0" height="20" rx="4" fill="#6e7681"/>
+  <rect x="254" y="454" width="261.5" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="254" y="486" width="146.7" height="20" rx="4" fill="#58a6ff"/>
+  <rect x="254" y="518" width="77.0" height="20" rx="4" fill="#58a6ff"/>
 
   <g font-size="12" font-weight="500" text-anchor="end">
-    <text x="246" y="372.5" fill="#f0f6fc">This Engine (TP4 Ring)</text>
-    <text x="246" y="404.5" fill="#c9d1d9">MiaAI-Lab v1.10 (4&#215; Switch)</text>
-    <text x="246" y="436.5" fill="#f0f6fc">This Engine (TP3 2-Cable)</text>
-    <text x="246" y="468.5" fill="#c9d1d9">PenK1nG v0.8.0 (2&#215; Quant)</text>
-    <text x="246" y="500.5" fill="#f0f6fc">This Engine (TP2 SSD)</text>
-    <text x="246" y="532.5" fill="#f0f6fc">This Engine (TP1 SSD)</text>
+    <text x="242" y="372.5" fill="#c9d1d9">Upstream ds41-fast v0.22.1</text>
+    <text x="242" y="404.5" fill="#f0f6fc">This Engine (TP4 Ring)</text>
+    <text x="242" y="436.5" fill="#c9d1d9">MiaAI-Lab v1.10 (4&#215; Switch)</text>
+    <text x="242" y="468.5" fill="#f0f6fc">This Engine (TP3 2-Cable)</text>
+    <text x="242" y="500.5" fill="#f0f6fc">This Engine (TP2 SSD)</text>
+    <text x="242" y="532.5" fill="#f0f6fc">This Engine (TP1 SSD)</text>
   </g>
   <g font-size="11.5" font-weight="500" paint-order="stroke" stroke="#0d1117" stroke-width="6" stroke-linejoin="round">
-    <text x="594" y="372.5"><tspan font-weight="600" fill="#f0f6fc">15,040 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2.0 GHz &#183; 15,824 @ 80K (+5.5%)</tspan></text>
-    <text x="589" y="404.5"><tspan fill="#c9d1d9">14,810 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#8b949e">2.2 GHz cap &#183; Native</tspan></text>
-    <text x="532" y="436.5"><tspan font-weight="600" fill="#f0f6fc">12,167 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; +39.8% vs v1.2 TP3</tspan></text>
-    <text x="428" y="468.5"><tspan fill="#c9d1d9">7,368 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#8b949e">2.42 GHz &#183; 3.04 bpw quant</tspan></text>
-    <text x="424" y="500.5"><tspan font-weight="600" fill="#f0f6fc">7,210 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; 100% Native (7,748 @ 80K)</tspan></text>
-    <text x="340" y="532.5"><tspan font-weight="600" fill="#f0f6fc">3,340 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; 1&#215; Native (beats 2&#215; EXL3 2,656)</tspan></text>
+    <text x="612" y="372.5"><tspan fill="#c9d1d9">16,592 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#8b949e">2.2 GHz cap &#183; speedbench 128K</tspan></text>
+    <text x="591" y="404.5"><tspan font-weight="600" fill="#f0f6fc">15,553 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">2.0 GHz &#183; 16,280 @ 80K (+3.4%)</tspan></text>
+    <text x="575" y="436.5"><tspan fill="#c9d1d9">14,810 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#8b949e">2.2 GHz cap &#183; Native</tspan></text>
+    <text x="526" y="468.5"><tspan font-weight="600" fill="#f0f6fc">12,452 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; open 2-cable (+2.3%)</tspan></text>
+    <text x="411" y="500.5"><tspan font-weight="600" fill="#f0f6fc">6,987 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; Native (7,710 @ 80K)</tspan></text>
+    <text x="341" y="532.5"><tspan font-weight="600" fill="#f0f6fc">3,667 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">2.0 GHz &#183; 1&#215; Native (beats 2&#215; EXL3 3,309)</tspan></text>
   </g>
   <g font-size="10.5" fill="#6e7681" text-anchor="middle">
-    <text x="258" y="568">0</text>
-    <text x="323" y="568">3K</text>
-    <text x="388" y="568">6K</text>
-    <text x="453" y="568">9K</text>
-    <text x="518" y="568">12K</text>
-    <text x="583" y="568">15K</text>
-    <text x="648" y="568">18K tok/s</text>
+    <text x="254" y="568">0</text>
+    <text x="317" y="568">3K</text>
+    <text x="380" y="568">6K</text>
+    <text x="443" y="568">9K</text>
+    <text x="506" y="568">12K</text>
+    <text x="569" y="568">15K</text>
+    <text x="632" y="568">18K tok/s</text>
   </g>
 </svg>

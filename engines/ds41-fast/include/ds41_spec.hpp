@@ -3894,9 +3894,9 @@ struct GlobalScoredPrefixBudget {
     // Reserve all roots before dividing the remaining rows. Rotate any
     // remainder so a sub-one-draft budget doesn't always favor low IDs.
     static constexpr int predraft_slot_cap(int slots, int index, int k, int rows,
-                                           uint64_t step) noexcept {
+                                           uint64_t step, int verify_rows_cap = kVerifyRows) noexcept {
         if (slots <= 16) return k;
-        const int extra = std::max(0, std::min(rows, kVerifyRows) - slots);
+        const int extra = std::max(0, std::min(rows, verify_rows_cap) - slots);
         const int rank = (index + static_cast<int>(step % slots)) % slots;
         return std::min(k, extra / slots + (rank < extra % slots));
     }
@@ -4247,7 +4247,8 @@ struct GlobalScoredPrefixBudget {
     //     DS41_B18_BUDGET_C8, DS41_B18_BUDGET_C16.
     //   Intermediate C: exact smooth piecewise-linear interpolation between anchors:
     //     C=3 -> 18, C=4..8 -> 24,26,28,30,32, C=8..16 -> 32 + 4*(C - 8) (C10->40, C12->48, C16->64).
-    static int row_budget(int active_slots, int policy_mode = kPolicyScored) noexcept {
+    static int row_budget(int active_slots, int policy_mode = kPolicyScored,
+                          int verify_rows_cap = kVerifyRows) noexcept {
         if (active_slots <= 0) return 0;
         if (active_slots == 1) return 6; // C=1 unaffected (root + 5..7 drafts; never pruned unless DS41_CONF_GATE_C1=1)
         if (policy_mode == kPolicyUniformK2 || policy_mode == kPolicyUniformK3) {
@@ -4264,7 +4265,7 @@ struct GlobalScoredPrefixBudget {
             if (active_slots <= 16) {
                 return 16 + ((active_slots - 8) * 12 + 4) / 8; // C=8->16 .. C=16->28
             }
-            return std::min(kVerifyRows, 28 + 2 * (active_slots - 16));
+            return std::min(verify_rows_cap, 28 + 2 * (active_slots - 16));
         }
         // Policy 3 (PB-B18 scored), Policy 6 (round-robin control), or fallback:
         // Canonical TP4 production anchors: C2=12, C4=20, C8=24, C16=64 (independent DS41_B18_BUDGET_C* env overrides).
@@ -4289,10 +4290,11 @@ struct GlobalScoredPrefixBudget {
             return std::max(active_slots, b8 + ((active_slots - 8) * (b16 - b8) + 4) / 8); // C=9..15 -> 29..59
         }
         const int tail_slope = std::max(1, (b16 - b8 + 4) / 8);
-        return std::min(kVerifyRows, std::max(active_slots, b16 + tail_slope * (active_slots - 16)));
+        return std::min(verify_rows_cap, std::max(active_slots, b16 + tail_slope * (active_slots - 16)));
     }
 
-    static int max_proposals_per_slot(int active_slots, int policy_mode = kPolicyScored) noexcept {
+    static int max_proposals_per_slot(int active_slots, int policy_mode = kPolicyScored,
+                                      int verify_rows_cap = kVerifyRows) noexcept {
         if (active_slots <= 0) return 0;
         if (active_slots <= 16 && policy_mode == kPolicyUniformK2) return 2;
         if (active_slots <= 16 && policy_mode == kPolicyUniformK3) return 3;
@@ -4304,8 +4306,10 @@ struct GlobalScoredPrefixBudget {
         if (policy_mode == kPolicyUniformK2) base_k = 2;
         if (policy_mode == kPolicyUniformK3) base_k = 3;
         if (active_slots > 16) {
-            const int rows = policy_mode > kPolicyDisabled ? row_budget(active_slots, policy_mode) : kVerifyRows;
-            base_k = predraft_slot_cap(active_slots, 0, base_k, rows, 0);
+            const int rows = policy_mode > kPolicyDisabled
+                ? row_budget(active_slots, policy_mode, verify_rows_cap)
+                : verify_rows_cap;
+            base_k = predraft_slot_cap(active_slots, 0, base_k, rows, 0, verify_rows_cap);
         }
         if (active_slots >= 12) {
             base_k = std::min(base_k, parse_env_budget_override("DS41_B18_MAX_K_C16", base_k, 0));
@@ -4315,7 +4319,7 @@ struct GlobalScoredPrefixBudget {
             base_k = std::min(base_k, parse_env_budget_override("DS41_B18_MAX_K_C4", base_k, 0));
         }
         if (active_slots >= 2 && policy_mode > kPolicyDisabled) {
-            const int extra = std::max(0, row_budget(active_slots, policy_mode) - active_slots);
+            const int extra = std::max(0, row_budget(active_slots, policy_mode, verify_rows_cap) - active_slots);
             if (extra < base_k) base_k = extra;
         }
         return base_k;

@@ -54,11 +54,10 @@ inline constexpr bool can_reuse_base_logits(bool sam_prior_active, bool hfd_acti
     return !sam_prior_active && !hfd_active;
 }
 
-// In-graph paired Y-tree continuation rows are only consumed by sampled
-// Shared-Gumbel posterior renewal trees (temperature > 0). Greedy B=1
-// never reads them, so it skips computing and exchanging the second history.
-inline bool ingraph_ycont_needed_for_temp(float temperature) noexcept {
-    return std::isfinite(temperature) && (temperature > 0.0f);
+// Sampled B=1 trees (T > 0) always consume in-graph paired Y-tree continuation rows.
+// Greedy B=1 trees (T == 0) consume them only when allow_greedy is true (W <= 2 via TpFeaturePolicy).
+inline bool ingraph_ycont_needed_for_temp(float temperature, bool allow_greedy = true) noexcept {
+    return std::isfinite(temperature) && (allow_greedy ? (temperature >= 0.0f) : (temperature > 0.0f));
 }
 
 static constexpr int32_t kMaxForkLen                 = 3;     // alt_0 + up to 2 continuation tokens

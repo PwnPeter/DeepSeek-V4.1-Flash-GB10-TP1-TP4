@@ -49,7 +49,12 @@ void Ds41ModelWeights::release() {
     owned_gpu_allocs_.clear();
     if (registered_host_slab_) {
         (void)cudaHostUnregister(registered_host_slab_);
+        if (mlocked_host_slab_) {
+            ds41::pinned_mlock::best_effort_munlock_range(registered_host_slab_, registered_host_slab_bytes_);
+        }
         registered_host_slab_ = nullptr;
+        registered_host_slab_bytes_ = 0u;
+        mlocked_host_slab_ = false;
     }
     embed_w_ = DenseTensorView{};
     embed_cache_ = nullptr;
@@ -1082,9 +1087,15 @@ bool Ds41ModelWeights::bind_from_pack(
         (void)cudaDeviceGetAttribute(&pageable_access, cudaDevAttrPageableMemoryAccess, 0);
         if (!pageable_access && loader.slab_data() && loader.payload_bytes() > 0) {
             void* slab_base = const_cast<uint8_t*>(loader.slab_data());
+            const auto ml = ds41::pinned_mlock::maybe_mlock_before_register(
+                slab_base, loader.payload_bytes(), "pack_host_slab", /*read_only=*/true);
             if (cudaHostRegister(slab_base, loader.payload_bytes(),
                                  cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
                 registered_host_slab_ = slab_base;
+                registered_host_slab_bytes_ = loader.payload_bytes();
+                mlocked_host_slab_ = ml.locked;
+            } else if (ml.locked) {
+                ds41::pinned_mlock::best_effort_munlock_range(slab_base, loader.payload_bytes());
             }
         }
     }

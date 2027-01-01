@@ -61,6 +61,14 @@ struct PendingPldPromptIndex {
     bool armed = false;
 
     template <typename Pld>
+    static auto maybe_mark_phase_boundary(Pld* p, int) noexcept
+        -> decltype(p->mark_phase_boundary(), void()) {
+        p->mark_phase_boundary();
+    }
+    template <typename Pld>
+    static void maybe_mark_phase_boundary(Pld*, long) noexcept {}
+
+    template <typename Pld>
     void flush(std::unique_ptr<Pld>& pld_index, const std::vector<int32_t>& prompt) noexcept {
         if (!armed) return;
         armed = false;
@@ -70,6 +78,7 @@ struct PendingPldPromptIndex {
             if (n > 0u) {
                 pld_index->append_batch(prompt.data() + (prompt.size() - n), n);
             }
+            maybe_mark_phase_boundary(pld_index.get(), 0);
         } catch (...) {
             pld_index.reset();
         }

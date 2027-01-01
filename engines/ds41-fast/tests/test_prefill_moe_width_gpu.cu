@@ -44,7 +44,7 @@ using ds41::runtime::P24aRawTx;
 using ds41::runtime::ref_shared_w2_band_kernel;
 using ds41::runtime::rt_prefill_moe_w2_p24a_kernel;
 
-constexpr int kRows[] = {385, 593, 768, 1017, 1525, 2033, 2541, 2732, 4096, 5460, 5462, 7168, 8192, 16384};
+constexpr int kRows[] = {385, 593, 768, 1017, 1525, 2033, 2541, 2732, 4096, 5460, 5462, 7168, 8192, 10240, 10241, 12288, 16384};
 constexpr int kTestM = 16384, kSms = 48;
 constexpr size_t kTestPairs = size_t(kTestM) * 6;
 static_assert(ds41::prefill_moe::has_tile_kernels(kI));
@@ -95,16 +95,17 @@ void p24d(World& W, const Csr& c, int ma, bool p43a, bool queue_ready) {
 }
 
 // The launches of run_moe_sublayer for 160..2560 rows. `in` holds the rows of the last reference run.
-void hybrid(World& W, W1W3Ref& in, const Csr& c, int cutoff) {
+void hybrid(World& W, W1W3Ref& in, const Csr& c, int cutoff, bool whole_small_only = false) {
     const uint8_t none[128]{};
     CHECK_TRUE(w::use_sized_queues(c.m, kI, kCap, false, true), "no room for the sized queues");
     w::rt_p24d_build_work_96_kernel<<<1, kE>>>(c.offs, c.n, kI / 192, kCap, false, W.items, W.jobs, true, cutoff,
-        in.sparse.p, in.num_sparse.p, in.ctr.p, 1);
+        in.sparse.p, in.num_sparse.p, in.ctr.p, 1, /*p43a=*/false, whole_small_only);
     CHECK_CUDA(opt::launch_decode_w1w3_p13c(in.x.p, in.xs.p, c.rows, W.rw, c.offs, c.act, W.w1.wp, W.w1.sp, W.w1.op,
         W.w3.wp, W.w3.sp, W.w3.op, W.out, W.sc, c.m, kH, kI, kSms, in.num_sparse.p, in.ctr.p, nullptr, -1, in.sparse.p));
     w::launch_prefill_moe_w1w3_p24d(in.x.p, in.xs.p, c.rows, W.rw, c.offs, c.act, c.n, W.items, W.jobs, kCap, c.m,
         W.w1.tm, W.w1.sp, W.w1.op, W.w3.tm, W.w3.sp, W.w3.op, none, none, false, W.out, W.sc, kH, kI, nullptr,
-        nullptr, 0, 0, 0, true, true, cutoff);
+        nullptr, 0, 0, 0, true, true, cutoff,
+        /*prime_tma=*/false, /*request_p43a=*/false, /*wave_blocks=*/0, /*joined=*/nullptr, whole_small_only);
     CHECK_CUDA(cudaGetLastError());
 }
 
@@ -124,9 +125,13 @@ int w1w3_case(World& W, W1W3Ref& ref_run, const Csr& c, const char* route) {
     expect(ref, "P43A", [&] { build_queue<kI>(W, c, true); p24d(W, c, ma, true, true); });
     if (w::use_p43a(m, kH, kI, false, 1, -1))   // the launcher picks and builds the queue itself
         expect(ref, "P43A from the launcher", [&] { p24d(W, c, ma, true, false); });
-    if (m <= 2560)
-        for (const int cutoff : {32, 16}) expect(ref, "p13c + sized P24D", [&] { hybrid(W, ref_run, c, cutoff); });
-    // The runtime takes the pipe for one chunk from 14,336 rows. The kernel has no such limit.
+    if (m <= 2560) {
+        for (const int cutoff : {32, 16}) {
+            expect(ref, "p13c + sized P24D", [&] { hybrid(W, ref_run, c, cutoff, false); });
+            expect(ref, "p13c + sized P24D whole_small_only", [&] { hybrid(W, ref_run, c, cutoff, true); });
+        }
+    }
+    // The runtime takes the pipe for one chunk from 10,240 rows. The kernel has no such limit.
     CHECK_TRUE(W.pipe_gate(c) == (m >= w::kPipeSingleMinRows), "PIPE_SINGLE gate");
     expect(ref, "PIPE_SINGLE", [&] { build_queue<kI>(W, c, true); W.launch_pipe(c); });
 
@@ -369,7 +374,8 @@ struct Quarters {
         CHECK_CUDA(wg::launch_map({c.offs, c.act, c.n, c.rows, rw, c.slot}, l, t, self, nullptr, least));
         CHECK_CUDA(cudaDeviceSynchronize());
         int saved = 0;
-        const auto want = refmap::make_quarters(l, h, self, least, &saved);
+        wg::JudgeCounts jc{};
+        const auto want = refmap::make_quarters(l, h, self, least, &saved, &jc);
         const size_t n = h.rows.size(), places = size_t(l.places());
         refmap::HostMap got{read(t.new_of, places), read(t.old_of, places), read(t.own, size_t(l.own)), read(t.bounds, 5u * kE),
                             read(t.row13, n), read(t.row2, n), read(t.rw, n), read(t.slot, n)};
@@ -377,10 +383,16 @@ struct Quarters {
         const std::string wrong = refmap::check_map(l, h, got, self);
         CHECK_TRUE(wrong.empty(), (what + ": " + wrong).c_str());
         CHECK_TRUE(read(t.saved, 1)[0] == saved, (what + ": visits that the order saves").c_str());
+        CHECK_TRUE(read(t.delta_tiles, 1)[0] == jc.dt, (what + ": tiles that the order saves").c_str());
+        CHECK_TRUE(read(t.delta_runs, 1)[0] == jc.dr, (what + ": added W1/W3 source-part runs").c_str());
+        CHECK_TRUE(read(t.fault, 1)[0] == 0, (what + ": unexpected swap-invariant fault").c_str());
         CHECK_TRUE(got.new_of == want.new_of && got.old_of == want.old_of && got.own == want.own && got.bounds == want.bounds &&
                    got.row13 == want.row13 && got.row2 == want.row2 && got.rw == want.rw && got.slot == want.slot, (what + ": the map").c_str());
-        if (saved < least) CHECK_TRUE(got.row13 == h.rows && got.row2 == h.rows && got.rw == h.rw && got.slot == h.slot, (what + ": not the plain order").c_str());
-        else CHECK_TRUE(!refmap::first_part_in_last_set(l, got), (what + ": a row of the first part in the last set").c_str());
+        if (!wg::quarters_accept(jc.dv, jc.dt, jc.dr, least)) {
+            CHECK_TRUE(got.row13 == h.rows && got.row2 == h.rows && got.rw == h.rw && got.slot == h.slot, (what + ": not the plain order").c_str());
+        } else {
+            CHECK_TRUE(!refmap::first_part_in_last_set(l, got), (what + ": a row of the first part in the last set").c_str());
+        }
         return got;
     }
 
@@ -674,6 +686,27 @@ int main(int argc, char** argv) {
             w2_checks += w2.run(W, c, name);
         }
         std::printf("width %d, M=%5d: equal to p13c on %zu routings\n", kI, m, std::size(routes));
+    }
+    // Wide-Verify M=193..384 production whole_small_only=true coverage against p13c reference.
+    for (const int m : {193, 256, 384}) {
+        const std::pair<const char*, Tokens> routes[] = {
+            {"uniform", sample_weights(m, std::vector<double>(kE, 1.0), ++seed)}, {"zipf 1.2", zipf(m, 1.2, ++seed)},
+            {"six experts", hot_six(m, 0)}, {"six + single rows", hot_six(m, 130)}};
+        for (const auto& [name, tok] : routes) {
+            const Csr c(tok);
+            const int ma = (m / 2) & ~7;
+            W.split_single(ma, m);
+            const auto expected = ref.run(W, c);
+            for (const int cutoff : {32, 16}) {
+                W.clear(0x55);
+                hybrid(W, ref, c, cutoff, /*whole_small_only=*/true);
+                const std::string what = std::string("p13c + sized P24D whole_small_only, ") + name;
+                require_equal(expected, W.read(), what.c_str(), m);
+                ++w1w3_checks;
+            }
+        }
+        std::printf("width %d, M=%5d (wide whole_small_only): equal to p13c on %zu routings\n",
+                    kI, m, std::size(routes));
     }
     std::printf("PASS test_prefill_moe_width_gpu: width %d, %d W1/W3 and %d W2 comparisons, 0 ULP\n", kI, w1w3_checks, w2_checks);
     return 0;

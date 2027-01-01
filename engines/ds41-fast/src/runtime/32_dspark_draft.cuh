@@ -47,6 +47,20 @@ int Ds41Tp4Runtime::dspark_draft_chunk(int rows) const noexcept {
     return dspark_head_bf16_refine_ ? ds41::dspark_g16::streams_without_int8_copy(streams, rows) : streams;
 }
 
+bool Ds41Tp4Runtime::ensure_tiled_draft_logits_capacity(int total_b, int k, std::string* err_out) {
+    if (!has_dspark() || total_b <= 0 || k <= 0 || k > kMaxSpecK) {
+        if (err_out) *err_out = "Invalid ensure_tiled_draft_logits_capacity arguments";
+        return false;
+    }
+    const auto& hw = weights_->head_weight();
+    if (!hw.valid()) {
+        if (err_out) *err_out = "LM head weight not bound in runtime";
+        return false;
+    }
+    const int V_local = hw.rows;
+    return ensure_block_verify_scratch(total_b * k, std::max(total_b * (k + 1), 2 * total_b * k), V_local, err_out);
+}
+
 bool Ds41Tp4Runtime::draft_dspark_block(
     const int32_t* slot_ids,
     const int32_t* input_tokens,
@@ -61,14 +75,20 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     bool save_draft_logits,
     bool capture_trace_draft_logits,
     const int32_t* exact_slot_k,
-    bool wide_step
+    bool wide_step,
+    int draft_slot_offset,
+    int physical_blk_override,
+    DsparkHostOverlapFn host_overlap_fn,
+    void* host_overlap_ctx
 ) {
+    tiled_p19c_valid_ = false;
     if (!has_dspark()) {
         if (err_out) *err_out = "DSpark mtp.0/1/2 weights not bound in runtime";
         return false;
     }
     if (!draft_experts_ok(err_out)) return false;
-    if (B <= 0 || B > cfg_.max_slots || K <= 0 || K > kMaxSpecK ||
+    if (B <= 0 || draft_slot_offset < 0 || draft_slot_offset + B > cfg_.max_slots ||
+        K <= 0 || K > kMaxSpecK ||
         !slot_ids || !input_tokens || !anchor_positions || !out_draft_tokens) {
         if (err_out) *err_out = "Invalid draft_dspark_block arguments";
         return false;
@@ -84,6 +104,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
         if (!any_neural_k) {
+            dspark_profile_ = {};
             last_draft_top8_valid_ = false;
             last_draft_sparse_valid_ = false;
             if (out_conf != nullptr) {
@@ -197,8 +218,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int step_chats = wide_step ? std::max(B, ds41::predraft_p27d::kC16ShortBlkMinBatch) : B;
     const int short_blk = ds41::predraft_p27d::resolve_c16_short_blk(
         step_chats, dspark_cfg_.c16_blk, binv_exact_bv_step);
+    const int eff_blk_override = binv_exact_bv_step ? 0 : physical_blk_override;
     const int blk = ds41::predraft_p27d::resolve_dspark_body_blk(
-        B, K, use_causal_refiner, short_blk, cfg_.max_batch_tokens, wide_step);
+        B, K, use_causal_refiner, short_blk, cfg_.max_batch_tokens, wide_step, eff_blk_override);
     last_dspark_body_blk_ = blk;
     const int n_base = use_causal_refiner ? kDsparkBlockSize : K;
     const int M_d = B * blk;
@@ -219,7 +241,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     }
 
     const int H = kHiddenSize;
-    const int tap_dim = dsp.num_taps * H;
     const int32_t noise_tok = (kDsparkNoiseTokenId < ew.rows) ? kDsparkNoiseTokenId : std::max(0, ew.rows - 1);
 
     // 1. Official 128-token DSpark SWA KV cache check (zero per-call heap allocations):
@@ -258,18 +279,15 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
         const int n_miss = static_cast<int>(h_dspark_miss_slots_.size());
-        const int gather_blocks = ((tap_dim & 7) == 0) ? (((tap_dim >> 3) + 255) / 256) : ((tap_dim + 255) / 256);
         for (int c0 = 0; c0 < n_miss; c0 += kSwaWindow) {
             const int nc = std::min(kSwaWindow, n_miss - c0);
-            if (!check_cuda(cudaMemcpyAsync(d_dspark_seed_slot_, h_dspark_miss_slots_.data() + c0,
-                                            static_cast<size_t>(nc) * sizeof(int32_t),
-                                            cudaMemcpyHostToDevice, stream_), "H2D dspark miss_slot", err_out)) {
-                return false;
-            }
-            rt_gather_slot_taps_kernel<<<dim3(gather_blocks, nc), 256, 0, stream_>>>(
-                d_slot_taps_, d_dspark_seed_slot_, d_dspark_seed_taps_, nc, tap_dim);
+            // seed_dspark_window_from_taps_dev uploads h_dspark_miss_slots_[c0..c0+nc) into
+            // d_dspark_seed_slot_ on stream_ before calling project_dspark_seed_main, so passing
+            // d_slot_taps_ + d_dspark_seed_slot_ eliminates both the duplicate H2D copy and the
+            // intermediate BF16 gather into d_dspark_seed_taps_.
             if (!seed_dspark_window_from_taps_dev(
-                    d_dspark_seed_taps_, h_dspark_miss_slots_.data() + c0, h_dspark_miss_pos_.data() + c0, nc, err_out)) {
+                    d_slot_taps_, h_dspark_miss_slots_.data() + c0, h_dspark_miss_pos_.data() + c0,
+                    nc, err_out, /*force_local_main_proj=*/false, d_dspark_seed_slot_)) {
                 return false;
             }
         }
@@ -352,7 +370,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // `DS41_TRACE_DUMP_PATH` allocates/writes `d_draft_logits_local_` WITHOUT disabling `use_gumbel_top8`!
     const bool need_draft_logits_buf = save_draft_logits || capture_trace_draft_logits;
     if (need_draft_logits_buf) {
-        if (!ensure_block_verify_scratch(B * K, std::max(B * (K + 1), 2 * B * K), V_local, err_out)) {
+        if (draft_slot_offset == 0) {
+            if (!ensure_block_verify_scratch(B * K, std::max(B * (K + 1), 2 * B * K), V_local, err_out)) {
+                return false;
+            }
+        } else if (!d_draft_logits_local_ || bv_draft_v_local_ != V_local ||
+                   bv_draft_rows_cap_ < (draft_slot_offset + B) * K) {
+            if (err_out) *err_out = "Tiled draft_dspark_block missing pre-allocated draft logits buffer";
             return false;
         }
     }
@@ -597,7 +621,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         hfd_enabled() &&
         (d_hfd_keys_ != nullptr) &&
         (d_hfd_keys_step_ != nullptr) &&
-        (B * K <= hfd_keys_rows_cap_) &&
+        ((draft_slot_offset + B) * K <= hfd_keys_rows_cap_) &&
         (V_local == hfd_bank_->view().V_local);
     const bool p25b_oco_scale_eff =
         (!use_causal_refiner) && (!p19c_5x4_eff) && (!use_dev_scales) &&
@@ -667,11 +691,11 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (hview.rank <= ds41::hfd::kRankLow) {
             rt_hfd_compute_keys_strided_kernel<ds41::hfd::kRankLow><<<bc, 32, 0, stream_>>>(
                 d_dspark_prev_toks_, hfd_mk_u16, hfd_mk_rows, hfd_mk_dim,
-                hx_u16, H, d_hfd_keys_step_, d_hfd_keys_, hfd_keys_rows_cap_, b0, bc, K, j);
+                hx_u16, H, d_hfd_keys_step_, d_hfd_keys_, hfd_keys_rows_cap_, draft_slot_offset + b0, bc, K, j);
         } else {
             rt_hfd_compute_keys_strided_kernel<ds41::hfd::kRankHigh><<<bc, 32, 0, stream_>>>(
                 d_dspark_prev_toks_, hfd_mk_u16, hfd_mk_rows, hfd_mk_dim,
-                hx_u16, H, d_hfd_keys_step_, d_hfd_keys_, hfd_keys_rows_cap_, b0, bc, K, j);
+                hx_u16, H, d_hfd_keys_step_, d_hfd_keys_, hfd_keys_rows_cap_, draft_slot_offset + b0, bc, K, j);
         }
         const int32_t* hfd_sids = p25b_hfd_masked
             ? (d_p25b_hfd_slot_ids_ + b0)
@@ -721,6 +745,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     };
 
     const bool stream_mb_publish =
+        (draft_slot_offset == 0) &&
         (d_dspark_stream_mb_ != nullptr) &&
         ds41::engram_dpf::engram_draft_prefetch_enabled_from_env() &&
         (B <= ds41::engram_dpf::kMaxDraftBatch) && (B <= B_chunk) &&
@@ -800,6 +825,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool dspark_graph_allowed =
         cuda_graph_enabled_ &&
         effective_dspark_graph() &&
+        (draft_slot_offset == 0 || (!need_draft_logits_buf && !hfd_active)) &&
         ((weights_->world_size() == 1) ||
          (comm_.is_graph_capturable &&
           (comm_.graph_max_allreduce_elems == 0u ||
@@ -808,13 +834,14 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // Two histories share one projection, one Markov weight scan and one
     // (wider) gather per position. Keep the collective shape independent
     // of graph cache hits, local INT8/INT4 head layouts, and RES16 fusion paths.
-    // Only sampled B=1 (temperature > 0) produces Gumbel posteriors that can
-    // consume Y-tree continuation rows; greedy B=1 skips the unused second history
-    // (sample_params[0].temperature is broadcast identically across all ranks, and
-    // DsparkFullGraphKey::p17f_fast bit 2 separates y_count == 0 vs y_count > 0).
-    const bool has_sampled = (sample_params != nullptr) &&
-        ds41::ytree_p28a::ingraph_ycont_needed_for_temp(sample_params[0].temperature);
-    const bool paired_rollout = has_sampled && gumbel_top8_cfg_.ingraph_ycont && B == 1 && K >= 2 &&
+    // Sampled (T > 0) B=1 trees always consume in-graph Y-tree continuation rows;
+    // greedy (T == 0) B=1 trees enable paired_rollout only on W <= 2 (tp_policy_.greedy_ingraph_ycont)
+    // so W=3/W=4 keep exact baseline greedy behavior. sample_params[0].temperature and world_size
+    // are identical across all ranks, and DsparkFullGraphKey::p17f_fast bit 2 separates y_count == 0 vs > 0.
+    const bool has_ycont_temp = (sample_params != nullptr) &&
+        ds41::ytree_p28a::ingraph_ycont_needed_for_temp(
+            sample_params[0].temperature, tp_policy_.greedy_ingraph_ycont);
+    const bool paired_rollout = has_ycont_temp && gumbel_top8_cfg_.ingraph_ycont && B == 1 && K >= 2 &&
         cfg_.max_slots >= 2 && p17f_on && dspark_graph_allowed && use_gumbel_top8 &&
         (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph())) &&
         has_markov && D_mk == 256 && use_fused_markov_argmax_eff_r16 && !use_causal_refiner &&
@@ -853,7 +880,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     auto run_chunk_head_and_rollout = [&](int b0, int bc, bool tp4_ring_mode, std::string* step_err) -> bool {
         const int rows_head = bc * n_base;
         float* d_draft_out_chunk = need_draft_logits_buf
-            ? (d_draft_logits_local_ + static_cast<size_t>(b0 * K) * static_cast<size_t>(V_local))
+            ? (d_draft_logits_local_ + static_cast<size_t>((draft_slot_offset + b0) * K) * static_cast<size_t>(V_local))
             : nullptr;
 
         stamp(2);
@@ -1341,7 +1368,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
 
         if (need_draft_logits_buf && !use_causal_refiner && !use_fused_markov_argmax_eff_r16) {
-            const size_t dst_off = static_cast<size_t>(b0 * K) * static_cast<size_t>(V_local);
+            const size_t dst_off = static_cast<size_t>((draft_slot_offset + b0) * K) * static_cast<size_t>(V_local);
             const size_t copy_bytes = static_cast<size_t>(rows_head) * static_cast<size_t>(V_local) * sizeof(float);
             if (!check_cuda(cudaMemcpyAsync(d_draft_logits_local_ + dst_off, d_logits_local_, copy_bytes,
                                             cudaMemcpyDeviceToDevice, stream_),
@@ -1706,15 +1733,28 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         };
         stamp(4);
+        auto run_host_overlap_before_sync = [&]() noexcept {
+            if (!host_overlap_fn) return;
+            auto is_done_fn = [](void* s_ctx) noexcept -> bool {
+                cudaStream_t st = *static_cast<cudaStream_t*>(s_ctx);
+                return cudaStreamQuery(st) != cudaErrorNotReady;
+            };
+            const auto* mb_for_host = (stream_mb_publish && B == 1) ? h_dspark_stream_mb_ : nullptr;
+            host_overlap_fn(host_overlap_ctx, mb_for_host, B, K, decode_blocking_sync_, is_done_fn, &stream_);
+        };
         // ONE contiguous pinned D2H + ONE host sync for the ENTIRE DSpark draft!
         if (use_gumbel_top8) {
             if (!check_cuda(cudaMemcpyAsync(h_top8_out, d_top8_out,
                                             (static_cast<size_t>(B) * K + y_count) * sizeof(*h_top8_out),
                                             cudaMemcpyDeviceToHost, stream_), "D2H dspark top8 full", err_out) ||
-                !start_seam_prefetch(err_out) || // layer 0 weights, while the host plans the verify batch
-                !sync_decode_output_stream("sync dspark top8 full block", err_out)) {
+                !start_seam_prefetch(err_out)) { // layer 0 weights, while the host plans the verify batch
                 return false;
             }
+            run_host_overlap_before_sync();
+            if (!sync_decode_output_stream("sync dspark top8 full block", err_out)) {
+                return false;
+            }
+            kv_pool_.note_stream_synced();
             const auto& check = comm_.check_fault;
             if (check && !check()) {
                 if (err_out) *err_out = "TP4 comm/ring fault detected after DSpark Top-8 draft sync";
@@ -1752,9 +1792,14 @@ bool Ds41Tp4Runtime::draft_dspark_block(
              !check_cuda(cudaMemcpyAsync(h_p19c_h_buckets_, d_p19c_h_buckets_,
                                          static_cast<size_t>(B) * K * sizeof(uint8_t),
                                          cudaMemcpyDeviceToHost, stream_), "D2H p19c h_buckets", err_out)) ||
-            !sync_decode_output_stream("sync dspark full block", err_out)) {
+            (B == 1 && !start_seam_prefetch(err_out))) {
             return false;
         }
+        run_host_overlap_before_sync();
+        if (!sync_decode_output_stream("sync dspark full block", err_out)) {
+            return false;
+        }
+        kv_pool_.note_stream_synced();
         if (comm_.check_fault && !comm_.check_fault()) {
             if (err_out) *err_out = "TP4 comm/ring fault detected after DSpark draft sync";
             return false;
@@ -1879,7 +1924,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         const int bc = std::min(B_chunk, B - b0);
         const int rows_head = bc * n_base;
         float* d_draft_out_chunk = need_draft_logits_buf
-            ? (d_draft_logits_local_ + static_cast<size_t>(b0 * K) * static_cast<size_t>(V_local))
+            ? (d_draft_logits_local_ + static_cast<size_t>((draft_slot_offset + b0) * K) * static_cast<size_t>(V_local))
             : nullptr;
 
         // Upload seeds, temps, top_ps, base positions (`anchor_pos + 1`), and initial `prev_tok` ONCE per chunk (pinned H2D!)
@@ -1922,6 +1967,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     !check_cuda(cudaStreamSynchronize(stream_), "sync dspark top8 block", err_out)) {
                     return false;
                 }
+                kv_pool_.note_stream_synced();
                 if (comm_.check_fault && !comm_.check_fault()) {
                     if (err_out) *err_out = "TP4 comm/ring fault detected after DSpark Top-8 draft sync";
                     return false;
@@ -1985,6 +2031,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     !check_cuda(cudaStreamSynchronize(stream_), "sync dspark block", err_out)) {
                     return false;
                 }
+                kv_pool_.note_stream_synced();
                 if (comm_.check_fault && !comm_.check_fault()) {
                     if (err_out) *err_out = "TP4 comm/ring fault detected after DSpark draft sync";
                     return false;
@@ -2449,7 +2496,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 }
             }
             if (need_draft_logits_buf && !use_causal_refiner && !use_fused_markov_argmax_eff_r16) {
-                const size_t dst_off = static_cast<size_t>(b0 * K) * static_cast<size_t>(V_local);
+                const size_t dst_off = static_cast<size_t>((draft_slot_offset + b0) * K) * static_cast<size_t>(V_local);
                 const size_t copy_bytes = static_cast<size_t>(rows_head) * static_cast<size_t>(V_local) * sizeof(float);
                 if (!check_cuda(cudaMemcpyAsync(d_draft_logits_local_ + dst_off, d_logits_local_, copy_bytes,
                                                 cudaMemcpyDeviceToDevice, stream_),

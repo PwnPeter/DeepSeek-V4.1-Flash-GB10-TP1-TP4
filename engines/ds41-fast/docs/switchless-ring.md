@@ -250,7 +250,7 @@ All four devices should grow by a similar amount. `packet_seq_err` in `ports/1/h
 
 ## Benchmarks
 
-**Newest numbers:** [v0.21.0 against v0.20.4](benchmarks.md#against-v0204). The tables below are older.
+**Newest numbers:** [v0.22.0 against v0.21.0](benchmarks.md#against-v0210). The tables below are older.
 
 Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.18.0`, pure built-in defaults, CUDA&nbsp;13.5.79 build with `sparknet v0.8.0`, wired 200G control plane, Vision ON, GLP OFF, `0-ULP` lossless, `0 0 0 0` `packet_seq_err` across all 16 HCAs):
 

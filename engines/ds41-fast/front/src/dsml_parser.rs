@@ -209,6 +209,253 @@ pub fn parse_completion(raw: &MarkedText, thinking_prefilled: bool, parse_tools:
     parsed
 }
 
+/// Opt-in tool-name alias recovery (`DS41_TOOL_NAME_ALIAS=1`, default off).
+/// Clean-room inspired by MiaAI-Lab v1.7.1 PR #315 (Apache-2.0).
+pub fn tool_name_alias_from_env() -> bool {
+    matches!(
+        std::env::var("DS41_TOOL_NAME_ALIAS").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "ON" | "true" | "TRUE")
+    )
+}
+
+fn json_obj_entries_to_params(entries: &[(String, crate::JsonVal)]) -> Vec<ToolParam> {
+    let mut out: Vec<ToolParam> = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let param = ToolParam {
+            name: k.clone(),
+            is_string: v.as_str().is_some(),
+            value: v.as_str().map_or_else(|| v.to_python_json(), str::to_string),
+        };
+        if let Some(existing) = out.iter_mut().find(|p| p.name == *k) {
+            *existing = param;
+        } else {
+            out.push(param);
+        }
+    }
+    out
+}
+
+fn json_args_to_params(args: Option<&crate::JsonVal>) -> Option<Vec<ToolParam>> {
+    match args {
+        None | Some(crate::JsonVal::Null) => Some(Vec::new()),
+        Some(crate::JsonVal::Obj(entries)) => Some(json_obj_entries_to_params(entries)),
+        Some(crate::JsonVal::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Some(Vec::new());
+            }
+            match crate::parse_json(trimmed) {
+                Ok(crate::JsonVal::Obj(entries)) => Some(json_obj_entries_to_params(&entries)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn json_val_to_unwrapped_call(val: &crate::JsonVal) -> Option<ToolCall> {
+    let crate::JsonVal::Obj(_) = val else { return None };
+    let target = match val.get("function") {
+        Some(f @ crate::JsonVal::Obj(_)) => f,
+        Some(_) => return None,
+        None => val,
+    };
+    let name = target.get("name").and_then(crate::JsonVal::as_str)?.trim();
+    if name.is_empty() || name == "tool_call" {
+        return None;
+    }
+    let args = target.get("arguments").or_else(|| target.get("parameters"));
+    let params = json_args_to_params(args)?;
+    Some(ToolCall { name: name.to_string(), params })
+}
+
+fn unwrap_single_wrapper_call(tc: &ToolCall) -> Option<Vec<ToolCall>> {
+    if tc.name != "tool_call" {
+        return None;
+    }
+    if tc.params.len() == 1 {
+        let trimmed = tc.params[0].value.trim();
+        let parsed = crate::parse_json(trimmed).ok()?;
+        return match parsed {
+            crate::JsonVal::Obj(_) => {
+                if let Some(crate::JsonVal::Arr(items)) = parsed.get("calls") {
+                    if items.is_empty() {
+                        return None;
+                    }
+                    return items.iter().map(json_val_to_unwrapped_call).collect();
+                }
+                json_val_to_unwrapped_call(&parsed).map(|c| vec![c])
+            }
+            crate::JsonVal::Arr(items) => {
+                if items.is_empty() {
+                    return None;
+                }
+                items.iter().map(json_val_to_unwrapped_call).collect()
+            }
+            _ => None,
+        };
+    }
+    if tc.params.len() == 2 {
+        let name_p = tc.params.iter().find(|p| p.name == "name")?;
+        let args_p = tc.params.iter().find(|p| p.name == "arguments" || p.name == "parameters")?;
+        let name = name_p.value.trim();
+        if name.is_empty() || name == "tool_call" {
+            return None;
+        }
+        let args_val = if args_p.value.trim().is_empty() {
+            crate::JsonVal::Obj(Vec::new())
+        } else {
+            crate::parse_json(args_p.value.trim()).ok()?
+        };
+        let params = json_args_to_params(Some(&args_val))?;
+        return Some(vec![ToolCall { name: name.to_string(), params }]);
+    }
+    None
+}
+
+/// Recovers mutated `<｜DSML｜ invoke name="tool_call">` wrapper calls emitted occasionally by
+/// DeepSeek-V4.1-Flash-1214 (clean-room inspired by MiaAI-Lab v1.7.1 PR #353, Apache-2.0).
+/// Never runs when `"tool_call"` is an explicitly offered tool, fails closed on any malformed
+/// payload, and preserves exact `ContentSegment::ToolUse` ordering when one wrapper expands
+/// into multiple calls.
+pub fn unwrap_tool_call_wrappers(parsed: &mut ParsedCompletion, offered_names: &[String]) {
+    if offered_names.iter().any(|n| n == "tool_call") {
+        return;
+    }
+    if !parsed.tool_calls.iter().any(|tc| tc.name == "tool_call") {
+        return;
+    }
+    let old_calls = std::mem::take(&mut parsed.tool_calls);
+    let mut new_calls = Vec::with_capacity(old_calls.len());
+    let mut index_ranges = Vec::with_capacity(old_calls.len());
+    for tc in old_calls {
+        let start = new_calls.len();
+        if tc.name == "tool_call" {
+            if let Some(unwrapped) = unwrap_single_wrapper_call(&tc) {
+                new_calls.extend(unwrapped);
+            } else {
+                new_calls.push(tc);
+            }
+        } else {
+            new_calls.push(tc);
+        }
+        index_ranges.push(start..new_calls.len());
+    }
+    let old_segments = std::mem::take(&mut parsed.segments);
+    let mut new_segments = Vec::with_capacity(old_segments.len());
+    for seg in old_segments {
+        match seg {
+            ContentSegment::Text(t) => new_segments.push(ContentSegment::Text(t)),
+            ContentSegment::ToolUse(old_idx) => {
+                if let Some(range) = index_ranges.get(old_idx) {
+                    for new_idx in range.clone() {
+                        new_segments.push(ContentSegment::ToolUse(new_idx));
+                    }
+                }
+            }
+        }
+    }
+    parsed.tool_calls = new_calls;
+    parsed.segments = new_segments;
+}
+
+const SHELL_TOOL_ALIASES: &[&str] = &[
+    "bash",
+    "sh",
+    "shell",
+    "terminal",
+    "exec_command",
+    "execute_command",
+    "run_shell_command",
+];
+
+fn bare_tool_leaf(name: &str) -> &str {
+    let mut leaf = name;
+    for sep in ["::", "__", "/", ":", "."] {
+        if let Some((_, tail)) = leaf.rsplit_once(sep) {
+            if !tail.is_empty() {
+                leaf = tail;
+            }
+        }
+    }
+    leaf
+}
+
+fn ends_with_delimited_suffix_ci(full: &str, suffix: &str) -> bool {
+    if suffix.is_empty() || full.len() <= suffix.len() {
+        return false;
+    }
+    let split_at = full.len() - suffix.len();
+    if !full.is_char_boundary(split_at) || !full[split_at..].eq_ignore_ascii_case(suffix) {
+        return false;
+    }
+    let prefix = &full[..split_at];
+    ["::", "__", "_", ".", ":", "/"].iter().any(|sep| prefix.ends_with(sep))
+}
+
+/// Resolves a single emitted tool name against `offered_names` when unambiguous, returning `None`
+/// if already exact, unmatched, or ambiguous (fail-closed).
+pub fn resolve_tool_name_alias_single(raw: &str, offered_names: &[String]) -> Option<String> {
+    if raw.is_empty() || offered_names.is_empty() || offered_names.iter().any(|n| n == raw) {
+        return None;
+    }
+    // 1. Unique case-insensitive exact match.
+    let ci: Vec<&String> = offered_names.iter().filter(|n| n.eq_ignore_ascii_case(raw)).collect();
+    if ci.len() == 1 {
+        return Some(ci[0].clone());
+    }
+    if ci.len() > 1 {
+        return None;
+    }
+    // 2. Unique canonical shell alias match.
+    if SHELL_TOOL_ALIASES.iter().any(|a| raw.eq_ignore_ascii_case(a)) {
+        let shell_hits: Vec<&String> = offered_names
+            .iter()
+            .filter(|n| {
+                let leaf = bare_tool_leaf(n);
+                SHELL_TOOL_ALIASES.iter().any(|a| leaf.eq_ignore_ascii_case(a))
+            })
+            .collect();
+        if shell_hits.len() == 1 {
+            return Some(shell_hits[0].clone());
+        }
+        if shell_hits.len() > 1 {
+            return None;
+        }
+    }
+    // 3. Unique MCP / namespace-delimited suffix match (either direction).
+    let suffix_hits: Vec<&String> = offered_names
+        .iter()
+        .filter(|n| ends_with_delimited_suffix_ci(n, raw))
+        .collect();
+    if suffix_hits.len() == 1 {
+        return Some(suffix_hits[0].clone());
+    }
+    if suffix_hits.len() > 1 {
+        return None;
+    }
+    let reverse_hits: Vec<&String> = offered_names
+        .iter()
+        .filter(|n| ends_with_delimited_suffix_ci(raw, n))
+        .collect();
+    if reverse_hits.len() == 1 {
+        return Some(reverse_hits[0].clone());
+    }
+    None
+}
+
+/// Applies unambiguous tool-name alias recovery when `enabled` (`DS41_TOOL_NAME_ALIAS=1`).
+pub fn resolve_tool_name_aliases(tool_calls: &mut [ToolCall], offered_names: &[String], enabled: bool) {
+    if !enabled || offered_names.is_empty() {
+        return;
+    }
+    for tc in tool_calls {
+        if let Some(mapped) = resolve_tool_name_alias_single(&tc.name, offered_names) {
+            tc.name = mapped;
+        }
+    }
+}
+
 /// The blanks at the ends of the prose belong to the answer, for example the indentation of code. Only beside a tool call they
 /// are the separator that the model writes: those between two parts of the prose stay, the others go.
 #[derive(Default)]
@@ -503,6 +750,89 @@ fn push_coalesced_event(out: &mut Vec<StreamEvent>, ev: StreamEvent) {
     }
 }
 
+const MAX_PENDING_COMPLETED_CALLS: usize = 64;
+
+struct InflightToolCall {
+    index: usize,
+    name: String,
+    params: Vec<ToolParam>,
+    cur_param: Option<(String, bool, String)>,
+    bytes: usize,
+    overflow: bool,
+}
+
+impl InflightToolCall {
+    fn new(index: usize, name: String) -> Self {
+        let bytes = name.len();
+        let overflow = bytes > crate::tool_recall::MAX_ENTRY_BYTES;
+        Self {
+            index,
+            name,
+            params: Vec::new(),
+            cur_param: None,
+            bytes,
+            overflow,
+        }
+    }
+
+    fn start_param(&mut self, name: String, is_string: bool) {
+        if self.overflow {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(name.len());
+        if self.bytes > crate::tool_recall::MAX_ENTRY_BYTES {
+            self.overflow = true;
+            self.params.clear();
+            self.cur_param = None;
+            return;
+        }
+        self.cur_param = Some((name, is_string, String::new()));
+    }
+
+    fn append_value(&mut self, chunk: &str) {
+        if self.overflow {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(chunk.len());
+        if self.bytes > crate::tool_recall::MAX_ENTRY_BYTES {
+            self.overflow = true;
+            self.params.clear();
+            self.cur_param = None;
+            return;
+        }
+        if let Some((_, _, val)) = self.cur_param.as_mut() {
+            val.push_str(chunk);
+        }
+    }
+
+    fn finish_param(&mut self) {
+        if self.overflow {
+            self.cur_param = None;
+            return;
+        }
+        if let Some((name, is_string, value)) = self.cur_param.take() {
+            self.params.push(ToolParam {
+                name,
+                is_string,
+                value,
+            });
+        }
+    }
+
+    fn into_completed(self) -> Option<(usize, ToolCall)> {
+        if self.overflow || self.cur_param.is_some() {
+            return None;
+        }
+        Some((
+            self.index,
+            ToolCall {
+                name: self.name,
+                params: self.params,
+            },
+        ))
+    }
+}
+
 /// Deterministic incremental SSE state machine shared by OpenAI `/v1/chat/completions`
 /// (with or without `tools`) and Anthropic `/v1/messages` (`stream: true`).
 ///
@@ -514,6 +844,8 @@ pub struct StreamingDsmlSseState {
     phase: DsmlStreamPhase,
     buf: MarkedText,
     param_names: Vec<String>, // of the open invoke
+    cur_call: Option<InflightToolCall>,
+    completed_calls: std::collections::VecDeque<(usize, ToolCall)>,
     seen_reasoning_non_nl: bool,
     /// Directly behind the thinking: nothing of the answer has come yet.
     behind_thinking: bool,
@@ -536,6 +868,8 @@ impl StreamingDsmlSseState {
             },
             buf: MarkedText::with_capacity(128),
             param_names: Vec::new(),
+            cur_call: None,
+            completed_calls: std::collections::VecDeque::new(),
             seen_reasoning_non_nl: false,
             behind_thinking: false,
             prose: Prose::default(),
@@ -558,6 +892,16 @@ impl StreamingDsmlSseState {
 
     pub fn had_truncated_tool_call(&self) -> bool {
         self.parse_tools && self.truncated_tool_call
+    }
+
+    /// Takes the raw DSML `ToolCall` captured for a cleanly completed `StreamEvent::ToolEnd { index }`.
+    /// Returns `None` for truncated, malformed, or oversized calls (or when `!parse_tools`).
+    pub fn take_completed_call(&mut self, index: usize) -> Option<ToolCall> {
+        if !self.parse_tools {
+            return None;
+        }
+        let pos = self.completed_calls.iter().position(|(i, _)| *i == index)?;
+        self.completed_calls.remove(pos).map(|(_, tc)| tc)
     }
 
     fn emit_prose(text: String, out: &mut Vec<StreamEvent>) {
@@ -755,6 +1099,11 @@ impl StreamingDsmlSseState {
                                 self.buf.drain_to(header_end);
                                 let index = self.next_tool_index;
                                 self.next_tool_index += 1;
+                                self.cur_call = if self.parse_tools {
+                                    Some(InflightToolCall::new(index, name.clone()))
+                                } else {
+                                    None
+                                };
                                 out.push(StreamEvent::ToolStart { index, name });
                                 push_coalesced_event(
                                     out,
@@ -819,6 +1168,14 @@ impl StreamingDsmlSseState {
                             match bkind {
                                 InvokeBoundary::InvokeClose => {
                                     self.buf.drain_to(bpos + blen);
+                                    if let Some(done) =
+                                        self.cur_call.take().and_then(InflightToolCall::into_completed)
+                                    {
+                                        if self.completed_calls.len() >= MAX_PENDING_COMPLETED_CALLS {
+                                            self.completed_calls.pop_front();
+                                        }
+                                        self.completed_calls.push_back(done);
+                                    }
                                     push_coalesced_event(
                                         out,
                                         StreamEvent::ToolArgsDelta {
@@ -831,6 +1188,7 @@ impl StreamingDsmlSseState {
                                     self.phase = DsmlStreamPhase::InCalls;
                                 }
                                 InvokeBoundary::CallsClose => {
+                                    self.cur_call = None;
                                     self.buf.drain_to(bpos + blen);
                                     out.push(StreamEvent::ToolEnd { index });
                                     self.truncated_tool_call = true;
@@ -839,6 +1197,7 @@ impl StreamingDsmlSseState {
                                 InvokeBoundary::InvokeOpen => {
                                     // Unclosed invoke followed by another invoke opener: leave JSON
                                     // unclosed, mark truncated, and preserve the next opener for InCalls.
+                                    self.cur_call = None;
                                     self.buf.drain_to(bpos);
                                     out.push(StreamEvent::ToolEnd { index });
                                     self.truncated_tool_call = true;
@@ -865,6 +1224,7 @@ impl StreamingDsmlSseState {
                             // Malformed or partial DSML opener (e.g. `<｜DSML｜ param`) before
                             // close/next-invoke/EOS: treat as truncated and leave JSON unclosed.
                             if let Some((bpos, blen, bkind)) = earliest_boundary {
+                                self.cur_call = None;
                                 match bkind {
                                     InvokeBoundary::InvokeOpen => self.buf.drain_to(bpos),
                                     InvokeBoundary::InvokeClose | InvokeBoundary::CallsClose => {
@@ -881,6 +1241,7 @@ impl StreamingDsmlSseState {
                                 continue;
                             }
                             if is_done {
+                                self.cur_call = None;
                                 out.push(StreamEvent::ToolEnd { index });
                                 self.truncated_tool_call = true;
                                 self.buf.clear();
@@ -902,6 +1263,7 @@ impl StreamingDsmlSseState {
                         if let Some((pne_rel, flag_start, flag_end_rel, header_end)) = header_parsed {
                             if let Some((bpos, blen, bkind)) = earliest_boundary {
                                 if bpos < header_end {
+                                    self.cur_call = None;
                                     match bkind {
                                         InvokeBoundary::InvokeOpen => self.buf.drain_to(bpos),
                                         InvokeBoundary::InvokeClose | InvokeBoundary::CallsClose => {
@@ -925,6 +1287,7 @@ impl StreamingDsmlSseState {
                                 || self.param_names.iter().any(|p| p == pname_slice) {
                                 // Parameter header with a nested marker, a name already used in this invoke, or an
                                 // invalid `string="..."` value: mark truncated and leave JSON unclosed.
+                                self.cur_call = None;
                                 if let Some((bpos, blen, bkind)) = earliest_boundary {
                                     match bkind {
                                         InvokeBoundary::InvokeOpen => self.buf.drain_to(bpos),
@@ -950,6 +1313,9 @@ impl StreamingDsmlSseState {
                             let pname = pname_slice.to_string();
                             self.param_names.push(pname.clone());
                             let is_string = flag_slice == "true";
+                            if let Some(cc) = self.cur_call.as_mut() {
+                                cc.start_param(pname.clone(), is_string);
+                            }
                             self.buf.drain_to(header_end);
                             let mut key_prefix = String::with_capacity(pname.len() + 8);
                             if param_count > 0 {
@@ -982,6 +1348,7 @@ impl StreamingDsmlSseState {
                             continue;
                         }
                         if let Some((bpos, blen, bkind)) = earliest_boundary {
+                            self.cur_call = None;
                             match bkind {
                                 InvokeBoundary::InvokeOpen => self.buf.drain_to(bpos),
                                 InvokeBoundary::InvokeClose | InvokeBoundary::CallsClose => {
@@ -1000,6 +1367,7 @@ impl StreamingDsmlSseState {
                         if is_done {
                             // Never synthesize closing "}" on truncated invoke: leave JSON
                             // unparseable so clients never execute partial tool arguments.
+                            self.cur_call = None;
                             out.push(StreamEvent::ToolEnd { index });
                             self.truncated_tool_call = true;
                             self.buf.clear();
@@ -1013,6 +1381,7 @@ impl StreamingDsmlSseState {
                     }
 
                     if is_done {
+                        self.cur_call = None;
                         out.push(StreamEvent::ToolEnd { index });
                         self.truncated_tool_call = true;
                         self.buf.clear();
@@ -1034,6 +1403,10 @@ impl StreamingDsmlSseState {
                     if let Some((pos, blen, kind)) = find_earliest_param_boundary(&self.buf) {
                         match kind {
                             ParamBoundary::ParamClose => {
+                                if let Some(cc) = self.cur_call.as_mut() {
+                                    cc.append_value(&self.buf.text[..pos]);
+                                    cc.finish_param();
+                                }
                                 let mut delta = String::with_capacity(pos + 8);
                                 crate::push_json_escaped(&mut delta, &self.buf.text[..pos]);
                                 delta.push('"');
@@ -1051,6 +1424,7 @@ impl StreamingDsmlSseState {
                             | ParamBoundary::CallsClose
                             | ParamBoundary::InvokeOpen
                             | ParamBoundary::ParamOpen => {
+                                self.cur_call = None;
                                 if pos > 0 {
                                     let mut delta = String::with_capacity(pos + 8);
                                     crate::push_json_escaped(&mut delta, &self.buf.text[..pos]);
@@ -1081,6 +1455,7 @@ impl StreamingDsmlSseState {
                     if is_done {
                         // Escape and emit remaining bytes of the unterminated string parameter
                         // without appending a closing quote or brace so clients never execute it.
+                        self.cur_call = None;
                         if !self.buf.is_empty() {
                             let mut delta = String::with_capacity(self.buf.len() + 8);
                             crate::push_json_escaped(&mut delta, &self.buf.text);
@@ -1105,6 +1480,9 @@ impl StreamingDsmlSseState {
                         .max(self.buf.holdback(&PARAM_OPEN));
                     let cut = char_boundary_floor(&self.buf.text, self.buf.len().saturating_sub(hb));
                     if cut > 0 {
+                        if let Some(cc) = self.cur_call.as_mut() {
+                            cc.append_value(&self.buf.text[..cut]);
+                        }
                         let mut delta = String::with_capacity(cut + 8);
                         crate::push_json_escaped(&mut delta, &self.buf.text[..cut]);
                         push_coalesced_event(
@@ -1135,6 +1513,10 @@ impl StreamingDsmlSseState {
                             ParamBoundary::ParamClose => {
                                 raw_value.push_str(&self.buf.text[..pos]);
                                 self.buf.drain_to(pos + blen);
+                                if let Some(cc) = self.cur_call.as_mut() {
+                                    cc.append_value(&raw_value);
+                                    cc.finish_param();
+                                }
                                 key_prefix.push_str(&format_non_string(&raw_value));
                                 push_coalesced_event(
                                     out,
@@ -1151,6 +1533,7 @@ impl StreamingDsmlSseState {
                             | ParamBoundary::ParamOpen => {
                                 // Premature closure of non-string parameter: do not synthesize
                                 // JSON or count invocation as complete.
+                                self.cur_call = None;
                                 if kind == ParamBoundary::InvokeOpen {
                                     self.buf.drain_to(pos);
                                 } else {
@@ -1170,6 +1553,7 @@ impl StreamingDsmlSseState {
                     if is_done {
                         // Do not flush a partial raw value or synthesize "}": keep JSON
                         // unparseable so clients never execute a truncated tool call.
+                        self.cur_call = None;
                         self.buf.clear();
                         out.push(StreamEvent::ToolEnd { index });
                         self.truncated_tool_call = true;
@@ -1419,5 +1803,122 @@ impl StreamingDsmlParser {
 
     pub fn finish(&self) -> ParsedCompletion {
         parse_dsml_completion_with_think(&self.buf, self.thinking_prefilled)
+    }
+}
+
+#[cfg(test)]
+mod tool_recovery_tests {
+    use super::*;
+
+    fn s(v: &str) -> String {
+        v.to_string()
+    }
+
+    #[test]
+    fn unwrap_single_and_multi_tool_call_wrappers_preserving_segments() {
+        let raw = concat!(
+            "Before ",
+            "<｜DSML｜ calls>",
+            "<｜DSML｜ invoke name=\"tool_call\">",
+            "<｜DSML｜ parameter name=\"calls\" string=\"false\">",
+            "[{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\",\"limit\":10}},",
+            "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}}]",
+            "</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke>",
+            "</｜DSML｜ calls>",
+            " After"
+        );
+        let mut parsed = parse_dsml_completion(raw);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "tool_call");
+
+        let offered = vec![s("read_file"), s("write_file")];
+        unwrap_tool_call_wrappers(&mut parsed, &offered);
+
+        assert_eq!(parsed.tool_calls.len(), 2);
+        assert_eq!(parsed.tool_calls[0].name, "read_file");
+        assert_eq!(parsed.tool_calls[0].params.len(), 2);
+        assert_eq!(parsed.tool_calls[0].params[0], ToolParam { name: s("path"), is_string: true, value: s("a.rs") });
+        assert_eq!(parsed.tool_calls[0].params[1], ToolParam { name: s("limit"), is_string: false, value: s("10") });
+        assert_eq!(parsed.tool_calls[1].name, "write_file");
+        assert_eq!(parsed.tool_calls[1].params, vec![ToolParam { name: s("path"), is_string: true, value: s("b.rs") }]);
+        assert_eq!(
+            parsed.segments,
+            vec![
+                ContentSegment::Text(s("Before")),
+                ContentSegment::ToolUse(0),
+                ContentSegment::ToolUse(1),
+                ContentSegment::Text(s("  After")),
+            ]
+        );
+    }
+
+    #[test]
+    fn unwrap_skips_when_tool_call_is_offered_and_fails_closed_on_malformed() {
+        let raw_valid = concat!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"tool_call\">",
+            "<｜DSML｜ parameter name=\"call\" string=\"false\">{\"name\":\"ping\",\"arguments\":{}}</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let mut kept = parse_dsml_completion(raw_valid);
+        unwrap_tool_call_wrappers(&mut kept, &[s("tool_call"), s("ping")]);
+        assert_eq!(kept.tool_calls.len(), 1);
+        assert_eq!(kept.tool_calls[0].name, "tool_call");
+
+        let raw_bad = concat!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"tool_call\">",
+            "<｜DSML｜ parameter name=\"calls\" string=\"false\">[{\"name\":\"ok\"},{\"name\":\"\"}]</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let mut malformed = parse_dsml_completion(raw_bad);
+        unwrap_tool_call_wrappers(&mut malformed, &[s("ok")]);
+        assert_eq!(malformed.tool_calls.len(), 1);
+        assert_eq!(malformed.tool_calls[0].name, "tool_call");
+
+        let raw_pair = concat!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"tool_call\">",
+            "<｜DSML｜ parameter name=\"name\" string=\"true\">get_weather</｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"arguments\" string=\"false\">{\"city\":\"Paris\"}</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let mut pair = parse_dsml_completion(raw_pair);
+        unwrap_tool_call_wrappers(&mut pair, &[s("get_weather")]);
+        assert_eq!(pair.tool_calls.len(), 1);
+        assert_eq!(pair.tool_calls[0].name, "get_weather");
+        assert_eq!(pair.tool_calls[0].params, vec![ToolParam { name: s("city"), is_string: true, value: s("Paris") }]);
+    }
+
+    #[test]
+    fn resolve_tool_name_aliases_unambiguous_and_fail_closed() {
+        let offered = vec![
+            s("shell"),
+            s("mcp__fs__read_file"),
+            s("get_weather"),
+            s("alpha_run"),
+            s("beta_run"),
+        ];
+        // Disabled -> no-op.
+        let mut off_calls = vec![ToolCall { name: s("bash"), params: Vec::new() }];
+        resolve_tool_name_aliases(&mut off_calls, &offered, false);
+        assert_eq!(off_calls[0].name, "bash");
+
+        // Enabled -> exact, case-insensitive, shell alias, MCP suffix, reverse prefix, ambiguous fail-closed.
+        let mut calls = vec![
+            ToolCall { name: s("get_weather"), params: Vec::new() },
+            ToolCall { name: s("GET_WEATHER"), params: Vec::new() },
+            ToolCall { name: s("bash"), params: Vec::new() },
+            ToolCall { name: s("read_file"), params: Vec::new() },
+            ToolCall { name: s("functions.get_weather"), params: Vec::new() },
+            ToolCall { name: s("run"), params: Vec::new() },          // ambiguous: alpha_run vs beta_run
+            ToolCall { name: s("unknown_tool"), params: Vec::new() }, // unmatched
+        ];
+        resolve_tool_name_aliases(&mut calls, &offered, true);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[1].name, "get_weather");
+        assert_eq!(calls[2].name, "shell");
+        assert_eq!(calls[3].name, "mcp__fs__read_file");
+        assert_eq!(calls[4].name, "get_weather");
+        assert_eq!(calls[5].name, "run");
+        assert_eq!(calls[6].name, "unknown_tool");
     }
 }

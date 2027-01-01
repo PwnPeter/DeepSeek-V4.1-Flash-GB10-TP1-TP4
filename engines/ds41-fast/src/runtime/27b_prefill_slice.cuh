@@ -49,10 +49,15 @@ bool Ds41Tp4Runtime::ced_cyclic4_on() const noexcept {
     return ds41::cyclic4_ced::cyclic_tail_on(sp_ranks(), cfg_.max_batch_tokens);
 }
 
-bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows) const noexcept {
+bool Ds41Tp4Runtime::sp_prefill_eligible_for_rows(int rows, bool include_short_split) const noexcept {
     const char* sp_e = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = (!sp_e || sp_e[0] == '\0') ? true : (std::atoi(sp_e) != 0);
-    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    const int store_min = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    const bool short_split = include_short_split &&
+                             (short_prefill_mask_ & ds41::cyclic4_ced::kSplit256) != 0 &&
+                             store_min == ds41::prefix_resume::kSpMinRows;
+    const int sp_min_m = ds41::tp2_ws::sp_claim_min_rows(
+        store_min, short_split, ds41::force_prefill_fast::kSp256MinRows);
     return sp_env_on && comm_.sp_prefill_enabled && sp_world_ok() &&
            static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
            static_cast<bool>(comm_.allgather_bytes) &&

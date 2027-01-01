@@ -189,6 +189,7 @@ public:
         }
         ring_rsbal_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_rsbal_min_bytes_env(world_size);
         ring_pairwise_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_pairwise_min_bytes_env();
+        ring_1cta_policy_        = ds41::comm::ring_1cta_policy_from_env();
         roce_chunk_bytes_ = std::min<size_t>(12u * 1024u * 1024u, kRoceBufBytes); // 12 MiB 1-chunk ring slots!
         if (const char* eck = std::getenv("DS41_ROCE_CHUNK_KB"); eck && eck[0] != '\0') {
             char* end = nullptr;
@@ -482,13 +483,13 @@ public:
             const ds41::ring4_opt::Options& r4opt = ring4_options();
             pcfg.ring4_bf16_ag_min_bytes = r4opt.bf16_ag_min_bytes;
             pcfg.ring4_decode_ar_min_bytes = r4opt.decode_ar_min_bytes;
-            pcfg.ring4_wormhole_paired_rs = r4opt.wormhole_paired_rs;
+            pcfg.ring4_wormhole_paired_rs_min_bytes = r4opt.wormhole_paired_rs_min_bytes;
             if (r4opt.any()) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%d ring4 options: DS41_RING4_BF16_AG_MIN_BYTES=%zu "
-                    "DS41_RING4_SPARSE_SWA=%d DS41_RING4_DECODE_AR_MIN_BYTES=%zu DS41_RING4_WORMHOLE_PAIRED_RS=%d\n",
+                    "DS41_RING4_SPARSE_SWA=%d DS41_RING4_DECODE_AR_MIN_BYTES=%zu DS41_RING4_WORMHOLE_PAIRED_RS=%zu\n",
                     rank_, r4opt.bf16_ag_min_bytes, r4opt.sparse_swa ? 1 : 0, r4opt.decode_ar_min_bytes,
-                    r4opt.wormhole_paired_rs ? 1 : 0);
+                    r4opt.wormhole_paired_rs_min_bytes);
             }
             pcfg.idle_spin_ns = ds41::comm::kGpuDirectRingEngineIdleSpinNs;
             if (const char* eis = std::getenv("DS41_RING_IDLE_SPIN_MS"); eis && eis[0] != '\0') {
@@ -498,6 +499,7 @@ public:
                 }
             }
             pcfg.rsag_helper_spin_ns = ds41::comm::parse_rsag_helper_spin_ns_env();
+            pcfg.op_timeout_ms = ds41::comm::ring_op_timeout_ms(link_guard_);
             pcfg.enable_direct_mr = true;
             if (!ring_proxy_.start(ring_alloc_.control_host(), sparknet_.ring_mesh(), pcfg) ||
                 !ring_proxy_.direct_mr_active()) {
@@ -829,6 +831,7 @@ public:
                     }
                 }
                 pcfg.rsag_helper_spin_ns = ds41::comm::parse_rsag_helper_spin_ns_env();
+                pcfg.op_timeout_ms = ds41::comm::ring_op_timeout_ms(link_guard_);
                 pcfg.enable_direct_mr = direct_mr_bound;
                 if (ring_proxy_.start(ring_alloc_.control_host(), &ring_mesh_, pcfg)) {
                     ring_slot_max_elems_ = std::min(kRingSlotTxBytes, kRingSlotRxBytes) / sizeof(float);
@@ -1010,7 +1013,7 @@ public:
 #endif
         return ds41::ctrl::kRdmaCtrlMaxPayloadBytes;
     }
-    // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows, and RDMA bursts for a CMD_FORWARD or CMD_GRAMMAR_MASK longer than one slot.
+    // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows, and RDMA bursts for control commands longer than one slot.
     bool roce_prefill_ctrl_enabled() const noexcept { return roce_prefill_ctrl_; }
     // DS41_PREFILL_MULTI_PAIR_CMD: the token ids of a long prompt reach the workers once, not with every 32K pair.
     bool multi_pair_cmd_enabled() const noexcept { return multi_pair_cmd_; }
@@ -1174,12 +1177,14 @@ public:
             return sparknet_.healthy() && max_bytes <= sparknet_.host_slot_bytes();
         }
 #endif
+        const int hops = (world_size_ == 4) ? 2 : 1;
         auto* link0 = peer_links_[static_cast<size_t>(rank_ ^ 1)].get();
-        auto* link1 = peer_links_[static_cast<size_t>(rank_ ^ 2)].get();
-        if (!link0 || !link1) return false;
-        const size_t wire_cap = std::min<size_t>(
-            kRoceBufBytes,
-            std::min(link0->direct_wire_capacity_bytes(), link1->direct_wire_capacity_bytes()));
+        auto* link1 = (hops == 2) ? peer_links_[static_cast<size_t>(rank_ ^ 2)].get() : nullptr;
+        if (!link0 || (hops == 2 && !link1)) return false;
+        const size_t link_cap = (hops == 2)
+            ? std::min(link0->direct_wire_capacity_bytes(), link1->direct_wire_capacity_bytes())
+            : link0->direct_wire_capacity_bytes();
+        const size_t wire_cap = std::min<size_t>(kRoceBufBytes, link_cap);
         const size_t max_bytes =
             static_cast<size_t>(M) * ds41::runtime::kEngramRowsPerLayer *
             ds41::engram_dpf::kDecodeCompactEntryBytes;
@@ -1323,6 +1328,10 @@ public:
             }
         }
         return true;
+    }
+
+    void set_ring_op_timeout_for_link_guard(bool guarded) noexcept {
+        ring_proxy_.set_op_timeout_ms(ds41::comm::ring_op_timeout_ms(guarded));
     }
 
     bool idle_control_ok(uint32_t* next_ms) const noexcept {
@@ -1673,6 +1682,7 @@ public:
         hooks.vision_roce_is_ring4 = sparknet_ring4();
         hooks.poison_ring               = [this]() { this->mark_poisoned(); };
         hooks.abort_transport           = [this]() noexcept { this->abort_after_vision_fault(); };
+        hooks.ring_healthy_probe        = [this]() noexcept { return this->ring_healthy_probe(); };
         if (ring_alloc_.is_allocated()) {
             if (auto* hc = ring_alloc_.control_host()) {
                 hooks.ring_fault_host = &hc->fault;
@@ -1718,6 +1728,17 @@ public:
             ) -> bool {
                 return this->allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq);
             };
+#if defined(DS41_RING_HAS_ALLGATHER_BYTES)
+            if (ring_direct_active() && ring_prefill_ag_enabled_) {
+                hooks.broadcast_bytes = [this](
+                    int root, void* d_buf, size_t nbytes, cudaStream_t stream, uint32_t /*seq*/
+                ) -> bool {
+                    if (this->ring_broadcast_bytes(root, d_buf, nbytes, stream)) return true;
+                    poison_and_abort_ctrl();
+                    return false;
+                };
+            }
+#endif
 #if defined(DS41_RING_HAS_ALLGATHER_BYTES)
             if (ring4_options().sparse_swa && ring_direct_active() && ring_proxy_.direct_mr_active() && ring_prefill_ag_enabled_) {
                 hooks.swa_boundary_exchange = [this](
@@ -2355,7 +2376,7 @@ public:
             if (!from_bg_thread) poisoned_ = true;
             return false;
         };
-        if (!dst_raw_buf || local_count > total_expected_rows ||
+        if ((local_count > 0u && !local_entries_268b) || !dst_raw_buf || local_count > total_expected_rows ||
             total_expected_rows > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
             return fail_op();
         }
@@ -2375,7 +2396,7 @@ public:
             }
             return true;
         }
-        if (world_size_ != 4 || poisoned_) {
+        if (!tp_policy_.compact_engram || poisoned_ || rank_ < 0 || rank_ >= world_size_) {
             return fail_op();
         }
         if (!from_bg_thread) {
@@ -2406,15 +2427,17 @@ public:
         }
 #endif
 
+        const int hops = (world_size_ == 4) ? 2 : 1;
         auto* link0 = peer_links_[static_cast<size_t>(rank_ ^ 1)].get();
-        auto* link1 = peer_links_[static_cast<size_t>(rank_ ^ 2)].get();
-        if (!link0 || !link1) {
+        auto* link1 = (hops == 2) ? peer_links_[static_cast<size_t>(rank_ ^ 2)].get() : nullptr;
+        if (!link0 || (hops == 2 && !link1)) {
             return fail_op();
         }
         constexpr size_t kEntryBytes = ds41::engram_dpf::kDecodeCompactEntryBytes; // 268 B
-        const size_t wire_cap = std::min<size_t>(
-            kRoceBufBytes,
-            std::min(link0->direct_wire_capacity_bytes(), link1->direct_wire_capacity_bytes()));
+        const size_t link_cap = (hops == 2)
+            ? std::min(link0->direct_wire_capacity_bytes(), link1->direct_wire_capacity_bytes())
+            : link0->direct_wire_capacity_bytes();
+        const size_t wire_cap = std::min<size_t>(kRoceBufBytes, link_cap);
         if (total_expected_rows > wire_cap / kEntryBytes || sizeof(uint64_t) > wire_cap) {
             return fail_op();
         }
@@ -2435,13 +2458,13 @@ public:
             return true;
         };
 
-        // Pre-allocate all 4 Hop-0/Hop-1 sequence numbers unconditionally so `engram_seq_`
-        // ALWAYS advances identically (+4) across all 4 ranks even when one rank pair
-        // (`(0,1)` vs `(2,3)`) has `sym0 == 0` on small decode batches!
+        // Pre-allocate sequence numbers unconditionally for active hops so `engram_seq_`
+        // ALWAYS advances identically across all ranks (+2 on W=2, +4 on W=4) even when
+        // a rank pair has `sym0 == 0` on small decode batches!
         const uint32_t seq_h0_cnt  = engram_seq_++;
         const uint32_t seq_h0_data = engram_seq_++;
-        const uint32_t seq_h1_cnt  = engram_seq_++;
-        const uint32_t seq_h1_data = engram_seq_++;
+        const uint32_t seq_h1_cnt  = (hops == 2) ? engram_seq_++ : 0u;
+        const uint32_t seq_h1_data = (hops == 2) ? engram_seq_++ : 0u;
 
         // Hop 0 (rank ^ 1): 8B count exchange + compact payload exchange
         const uint64_t tx0_cnt = static_cast<uint64_t>(local_count);
@@ -2452,7 +2475,8 @@ public:
         uint64_t rx0_cnt = 0u;
         std::memcpy(&rx0_cnt, link0->direct_wire_recv_ptr(), sizeof(uint64_t));
         const uint64_t expected_u64 = static_cast<uint64_t>(total_expected_rows);
-        if (tx0_cnt > expected_u64 || rx0_cnt > expected_u64 - tx0_cnt) {
+        if (tx0_cnt > expected_u64 ||
+            (hops == 1 ? (rx0_cnt != expected_u64 - tx0_cnt) : (rx0_cnt > expected_u64 - tx0_cnt))) {
             return fail_op();
         }
 
@@ -2473,12 +2497,15 @@ public:
         }
         const uint8_t* rx0_ptr = link0->direct_wire_recv_ptr();
 
-        // Scatter local + peer0 into dst_raw_buf AND pack pair [local | peer0] for Hop 1!
+        // Scatter local + peer0 into dst_raw_buf (final on W=2; also pack pair [local | peer0] for Hop 1 on W=4).
         if (local_count > 0u && !scatter_entries(local_entries_268b, local_count)) {
             return fail_op();
         }
         if (rx0_cnt > 0u && !scatter_entries(rx0_ptr, static_cast<size_t>(rx0_cnt))) {
             return fail_op();
+        }
+        if (hops == 1) {
+            return true;
         }
 
         // Hop 1 (rank ^ 2): 8B pair-count exchange + compact pair payload exchange
@@ -2848,7 +2875,7 @@ public:
         if (layer_major != nullptr && !layer_major->valid(M)) return false;
         if (cold_shield != nullptr && !cold_shield->valid(M)) return false;
         if (prefill_slice != nullptr && !prefill_slice->valid()) return false;
-        if (paired_32k != nullptr && !paired_32k->valid(M)) return false;
+        if (paired_32k != nullptr && !paired_32k->valid(M, max_paired_chunk1_)) return false;
 
         const bool has_sp = (sample_params != nullptr);
         const bool has_snap = (B_snap > 0 && snap_slot_ids != nullptr && snap_ks != nullptr);
@@ -3045,11 +3072,13 @@ public:
         bool p25b_hfd_all_allowed = true,
         const int32_t* p25b_hfd_masked_slots = nullptr,
         const int32_t* exact_slot_k = nullptr,
-        bool wide_step = false
+        bool wide_step = false,
+        int physical_blk_override = 0
     ) {
         if (!is_active() || rank_ != 0) return true;
-        if (B <= 0 || K <= 0 || K > ds41::runtime::kMaxSpecK ||
+        if (B <= 0 || B > static_cast<int>(max_active_ctrl_b_) || K <= 0 || K > ds41::runtime::kMaxSpecK ||
             !slot_ids || !input_tokens || !anchor_positions) return false;
+        if (physical_blk_override != 0 && (physical_blk_override != 2 || K > 2)) return false;
 
         const bool has_sp = (sample_params != nullptr);
         const bool has_p19c_tbls = (p19c_tables != nullptr);
@@ -3080,7 +3109,8 @@ public:
                                (p25b_hfd_any_allowed ? 0x08000000u : 0u) |
                                (p25b_hfd_all_allowed ? 0x10000000u : 0u) |
                                (has_sp && exact_slot_k ? kDraftFlagSlotDepth : 0u) |
-                               (has_inline_trunc ? kDraftFlagInlineTruncate : 0u);
+                               (has_inline_trunc ? kDraftFlagInlineTruncate : 0u) |
+                               (physical_blk_override == 2 ? kDraftFlagBodyBlk2 : 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_DRAFT_DSPARK, static_cast<uint32_t>(B), flags, 0u};
         const size_t meta_bytes = static_cast<size_t>(B) * sizeof(int32_t);
         const size_t sp_bytes = has_sp ? static_cast<size_t>(B) * sizeof(WireSampleParams) : 0u;
@@ -3144,12 +3174,37 @@ public:
         }
         if (has_inline_trunc) {
             p += pending_trunc_.write_inline_trailer(p);
+        }
+        bool sent_ok = false;
+        if (!ds41::ctrl::needs_draft_part_v2(tx_cmd_buf_.size())) {
+            sent_ok = broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                            /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
+        } else {
+            const uint8_t* body_ptr = tx_cmd_buf_.data() + sizeof(StepCmdHeader);
+            const size_t body_len = tx_cmd_buf_.size() - sizeof(StepCmdHeader);
+            const uint64_t txn_seq = ++draft_part_v2_tx_seq_;
+            sent_ok =
+                ds41::ctrl::build_draft_part_v2_packet(
+                    kCtrlMagic, hdr.count, hdr.flags, hdr.prompt_total_len,
+                    txn_seq, body_ptr, body_len, 0u, tx_draft_part_buf_) &&
+                broadcast_ctrl_packet(tx_draft_part_buf_.data(), tx_draft_part_buf_.size(),
+                                      /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true) &&
+                ds41::ctrl::build_draft_part_v2_packet(
+                    kCtrlMagic, hdr.count, hdr.flags, hdr.prompt_total_len,
+                    txn_seq, body_ptr, body_len, 1u, tx_draft_part_buf_) &&
+                broadcast_ctrl_packet(tx_draft_part_buf_.data(), tx_draft_part_buf_.size(),
+                                      /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
+            if (!sent_ok) {
+                poison_and_abort_ctrl();
+            }
+        }
+        if (sent_ok && has_inline_trunc) {
             pending_trunc_.clear();
             if (prof_active_.load(std::memory_order_relaxed) && prof_) {
                 prof_->ctrl_trunc_coalesced++;
             }
         }
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
+        return sent_ok;
     }
 
     // (snapshot_spec & prepare_fork metadata are fused inline into broadcast_forward;
@@ -3201,7 +3256,56 @@ public:
             std::memcpy(p, items, payload_bytes);
         }
 
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false, deadline);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/false, deadline, /*allow_burst=*/true);
+    }
+
+    void set_max_paired_chunk1(int max_c1) noexcept {
+        max_paired_chunk1_ = ds41::paired_32k::max_chunk1_tokens(max_c1, world_size_);
+    }
+
+    void set_wide_verify_limits(int max_m, int max_runs, int max_slots, int model_len) noexcept {
+        wide_verify_limits_.wide_cap         = std::clamp(max_m, 0, ds41::wide_verify::kWideMaxRows);
+        wide_verify_limits_.max_batch_tokens = std::clamp(max_m, 0, ds41::wide_verify::kWideMaxRows);
+        wide_verify_limits_.max_runs         = std::clamp(max_runs, 1, ds41::wide_verify::kWideMaxRuns);
+        wide_verify_limits_.max_slots        = std::clamp(max_slots, 1, ds41::wide_verify::kWideMaxRuns);
+        wide_verify_limits_.vocab_size       = ds41::kVocabSize;
+        wide_verify_limits_.model_len        = std::clamp(model_len, 1, ds41::kMaxCtx);
+        wide_verify_limits_.min_rows         = 1;
+    }
+
+    const ds41::wide_verify::WideForwardHeader& last_worker_wide_fwd_hdr() const noexcept {
+        return worker_wide_fwd_hdr_;
+    }
+    const ds41::wide_verify::WidePlan& last_worker_wide_plan() const noexcept {
+        return worker_wide_plan_;
+    }
+    const ds41::wide_verify::WideFinishHeader& last_worker_wide_fin_hdr() const noexcept {
+        return worker_wide_fin_hdr_;
+    }
+    const std::vector<ds41::wide_verify::WideFinishItem>& last_worker_wide_fin_items() const noexcept {
+        return worker_wide_fin_items_;
+    }
+
+    bool broadcast_wide_forward(const ds41::wide_verify::WidePlan& plan, uint64_t seq, uint32_t flags) {
+        if (!is_active() || rank_ != 0) return true;
+        // Drain any prior deferred inline truncate on ALL ranks before entering a wide transaction.
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        if (!ds41::wide_verify::encode_wide_forward(plan, seq, flags, tx_cmd_buf_)) {
+            return false;
+        }
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
+    }
+
+    bool broadcast_wide_finish(uint64_t seq, uint32_t flags,
+                               const ds41::wide_verify::WideFinishItem* items, size_t count) {
+        if (!is_active() || rank_ != 0) return true;
+        if (!ds41::wide_verify::encode_wide_finish(seq, flags, items, count, tx_cmd_buf_)) {
+            return false;
+        }
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
     bool broadcast_checkpoint_slot(int32_t slot_id, int32_t ckpt_id) {
@@ -3331,7 +3435,7 @@ public:
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (!slot_ids || !positions || !sps || count <= 0 ||
-            !ds41::sync_opt::validate_batch_prefix_sample_count(static_cast<uint32_t>(count), ds41::kMaxActiveRequests)) {
+            !ds41::sync_opt::validate_batch_prefix_sample_count(static_cast<uint32_t>(count), static_cast<int>(max_active_ctrl_b_))) {
             return false;
         }
         if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
@@ -3353,9 +3457,10 @@ public:
             std::memcpy(p, &wsp, sizeof(wsp));
             p += sizeof(wsp);
         }
-        // Same channel as the one-slot command: at most 2,068 bytes, so RDMA takes it whole. TCP runs
-        // over the management network, whose load would then show up in every cached first token.
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false);
+        // Stay on RDMA control (2-frame burst on SparkNet when B > 126 exceeds the 4,080 B slot, up to
+        // 4,116 B at B = 128) so management TCP never adds latency to cached first tokens.
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
     static constexpr uint32_t kBvFlagHasSparseFork = 0x100u;
@@ -3387,7 +3492,8 @@ public:
         std::memcpy(p, tok_ids, n_u * sizeof(int32_t));
         p += n_u * sizeof(int32_t);
         std::memcpy(p, draft_temps, n_u * sizeof(double));
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
     bool broadcast_dspark_fork_cont(
@@ -3452,7 +3558,8 @@ public:
         for (size_t i = 0; i < n_u; ++i) {
             std::memcpy(p, &queries[i].target_tok, sizeof(int32_t)); p += sizeof(int32_t);
         }
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
     bool broadcast_prompt_logprobs(
@@ -3507,7 +3614,8 @@ public:
         if (has_sf) {
             std::memcpy(tx_cmd_buf_.data() + sizeof(hdr) + payload_bytes, sparse_fork, sf_bytes);
         }
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
     // v0.7 Native Vision: broadcast VL chunk embeddings [num_rows, 5120] BF16 + positions to workers
@@ -3659,6 +3767,84 @@ public:
             span ? static_cast<int64_t>(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs)
                  : static_cast<int64_t>(ds41::kv_vmm::kDefaultTxTimeoutMs));
         return ds41::vision_dp::send_report(ehdr, static_cast<uint32_t>(rank_), span,
+            [&](const void* data, size_t bytes) noexcept {
+                return send_all_deadline(rank0_ctrl_fd_, data, bytes, deadline);
+            });
+    }
+
+    // W2-1 Phase 2 (L5-Rebal, W=2): Rank 0 sends a lockstep CMD_VISION_QUANTUM to Rank 1 over TCP
+    // (ordered behind any prior RDMA control commands via CMD_CTRL_TCP_SYNC) and awaits the tagged
+    // WireVisionQuantumReply (+ BF16 features when state == Done) before issuing the next step CMD.
+    bool send_vision_quantum(
+        const ds41::vision_rank1::WireVisionQuantumCmd& cmd,
+        const uint16_t* patches_bf16
+    ) {
+        if (!is_active() || rank_ != 0 ||
+            !ds41::tp::tp_feature_policy(world_size_).vision_rank1_owner ||
+            !ds41::vision_rank1::validate_cmd(cmd)) {
+            return false;
+        }
+        if (cmd.patch_bytes > 0u && patches_bf16 == nullptr) return false;
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        const StepCmdHeader hdr{kCtrlMagic, CMD_VISION_QUANTUM, cmd.seq, cmd.op, cmd.patch_bytes};
+        tx_cmd_buf_.resize(sizeof(hdr) + sizeof(cmd));
+        std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
+        std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), &cmd, sizeof(cmd));
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs);
+        if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &deadline)) {
+            return false;
+        }
+        if (cmd.patch_bytes > 0u) {
+            const int fd = worker_ctrl_fds_[static_cast<size_t>(ds41::vision_rank1::kOwnerRank)];
+            if (fd < 0 || !send_all_deadline(fd, patches_bf16, static_cast<size_t>(cmd.patch_bytes), deadline)) {
+                poison_and_abort_ctrl();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool recv_vision_quantum_reply(
+        const ds41::vision_rank1::WireVisionQuantumCmd& expected_cmd,
+        ds41::vision_rank1::WireVisionQuantumReply& out_reply,
+        void* out_features_bf16,
+        size_t out_features_bytes,
+        std::chrono::steady_clock::time_point deadline,
+        std::string* err_out
+    ) {
+        if (!is_active() || rank_ != 0 ||
+            !ds41::tp::tp_feature_policy(world_size_).vision_rank1_owner ||
+            poisoned_.load(std::memory_order_acquire)) {
+            if (err_out) *err_out = "cluster is not connected";
+            return false;
+        }
+        const int fd = worker_ctrl_fds_[static_cast<size_t>(ds41::vision_rank1::kOwnerRank)];
+        if (fd < 0) {
+            if (err_out) *err_out = "rank 1 control socket closed";
+            return false;
+        }
+        return ds41::vision_rank1::recv_reply_and_features(
+            expected_cmd, out_reply, out_features_bf16, out_features_bytes,
+            [&](void* data, size_t bytes) noexcept {
+                return recv_all_deadline(fd, data, bytes, deadline);
+            }, err_out);
+    }
+
+    bool send_vision_quantum_reply(
+        const ds41::vision_rank1::WireVisionQuantumReply& reply,
+        const void* features_bf16
+    ) noexcept {
+        if (rank_ != static_cast<int>(ds41::vision_rank1::kOwnerRank) || rank0_ctrl_fd_ < 0) return false;
+        const bool is_lost =
+            static_cast<ds41::vision_rank1::ReplyState>(reply.state) == ds41::vision_rank1::ReplyState::Lost;
+        if (!is_lost && poisoned_.load(std::memory_order_acquire)) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+            reply.feature_bytes > 0u
+                ? static_cast<int64_t>(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs)
+                : static_cast<int64_t>(ds41::kv_vmm::kDefaultTxTimeoutMs));
+        return ds41::vision_rank1::send_reply_and_features(
+            reply, features_bf16,
             [&](const void* data, size_t bytes) noexcept {
                 return send_all_deadline(rank0_ctrl_fd_, data, bytes, deadline);
             });
@@ -3895,6 +4081,74 @@ public:
         record_ring_pending_stream(stream);
         return cudaGetLastError() == cudaSuccess;
     }
+
+    // Arbitrary-root 1-to-all device byte broadcast over GpuDirectRing (`BCAST_ROOT{0..3}_BYTES_1HOP`).
+    // Used by compact L20 checkpoint gathers so only actual owning ranks transfer bytes (0 padding).
+    bool ring_broadcast_bytes(
+        int root,
+        void* d_buf,
+        size_t total_bytes,
+        cudaStream_t stream
+    ) {
+        if (total_bytes == 0u) return true;
+        if (!ds41::comm::ring_world_supported(world_size_) || root < 0 || root >= world_size_ || !d_buf) return false;
+        if (poisoned_.load(std::memory_order_acquire) || !ring_direct_active()) return false;
+        if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+
+        ds41::comm::GpuDirectRingControl* d_ctrl = ring_alloc_.control_dev();
+        ds41::comm::GpuRingDevState* d_ds        = ring_alloc_.dev_state();
+        const size_t chunk_cap_bytes = std::min(roce_chunk_bytes_, std::min(kRingSlotTxBytes, kRingSlotRxBytes));
+        const ds41::comm::GpuDirectRingOp op = ds41::comm::ring_bcast_root_op(root);
+        if (!d_ctrl || !d_ds || chunk_cap_bytes == 0u || op == ds41::comm::GpuDirectRingOp::NONE) {
+            poisoned_.store(true, std::memory_order_release);
+            return false;
+        }
+
+        const uint32_t flags =
+            (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
+            (sparknet_ring4() ? ds41::comm::kRingFlagRing4Split : ds41::comm::kRingFlagNone) |
+            ds41::comm::kRingFlagInlineHint;
+        auto* d_u8 = static_cast<uint8_t*>(d_buf);
+        const int pidx_from_root = (rank_ != root) ? ds41::comm::ring_peer_index(rank_, root, world_size_) : -1;
+
+        for (size_t off = 0u; off < total_bytes; off += chunk_cap_bytes) {
+            const size_t cnt = std::min(chunk_cap_bytes, total_bytes - off);
+            ds41::comm::ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, stream>>>(
+                d_ctrl, d_ds);
+            if (rank_ == root) {
+                const size_t stage_work = ((cnt & 15u) == 0u) ? (cnt >> 4) : cnt;
+                const unsigned int stage_blocks = static_cast<unsigned int>(
+                    std::min<size_t>(48u, std::max<size_t>(1u, (stage_work + 255u) / 256u)));
+                ds41::comm::ds41_ring_stage_tx_bytes_kernel<<<stage_blocks, 256, 0, stream>>>(
+                    d_ctrl, d_u8 + off, static_cast<uint64_t>(cnt), d_ds);
+                ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
+                    d_ctrl, op, static_cast<uint64_t>(cnt), 1u, flags, d_ds);
+                ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+                    if constexpr (ds41::comm::ring_uses_rx_credit(decltype(w)::value)) {
+                        ds41::comm::ds41_ring_root_release_kernel<decltype(w)::value><<<1, 1, 0, stream>>>(d_ctrl, d_ds);
+                    }
+                });
+            } else {
+                ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
+                    d_ctrl, op, static_cast<uint64_t>(cnt), 1u, flags, d_ds);
+                const size_t unpack_work = ((cnt & 15u) == 0u) ? (cnt >> 4) : cnt;
+                const unsigned int unpack_blocks = static_cast<unsigned int>(
+                    std::min<size_t>(48u, std::max<size_t>(1u, (unpack_work + 255u) / 256u)));
+                ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+                    ds41::comm::ds41_ring_wait_one_peer_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
+                        d_ctrl, static_cast<uint64_t>(cnt), pidx_from_root, 40000000u, 0ull, d_ds);
+                    ds41::comm::ds41_ring_unpack_bcast_root_bytes_kernel<decltype(w)::value><<<unpack_blocks, 256, 0, stream>>>(
+                        d_ctrl, d_u8, root, static_cast<uint64_t>(cnt), static_cast<uint64_t>(off), 0ull, d_ds);
+                });
+            }
+        }
+
+        record_ring_pending_stream(stream);
+        return cudaGetLastError() == cudaSuccess;
+    }
 #endif
 
     // Rows whose token a JSON schema refused, each with its mask: every rank draws them again (sample_rows_masked).
@@ -3941,6 +4195,12 @@ public:
     ds41::vision_roce::WireVisionRoceHeader last_worker_vis_encode_roce_hdr() const noexcept { return worker_vis_encode_roce_hdr_; }
     const std::vector<uint16_t>& last_worker_vis_encode_patches() const noexcept { return worker_vis_encode_patches_bf16_; }
     const std::vector<ds41::vision_dp::WireVisionEncodeHeader>& last_worker_vis_dp_batch() const noexcept { return worker_vis_dp_batch_; }
+    const ds41::vision_rank1::WireVisionQuantumCmd& last_worker_vis_quantum_cmd() const noexcept { return worker_vis_quantum_cmd_; }
+    std::vector<uint16_t> take_worker_vis_encode_patches() noexcept {
+        std::vector<uint16_t> out;
+        out.swap(worker_vis_encode_patches_bf16_);
+        return out;
+    }
     void release_worker_vis_encode_patches() noexcept { std::vector<uint16_t>().swap(worker_vis_encode_patches_bf16_); }
     bool last_worker_cmd_tcp() const noexcept { return last_cmd_tcp_; }
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
@@ -3948,6 +4208,21 @@ public:
     WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
     WireLayerMajor last_worker_layer_major() const noexcept { return worker_layer_major_; } // count 0: one chunk
     const ds41::cold_shield::Rows& last_worker_cold_shield() const noexcept { return worker_cold_shield_; }
+    void set_max_active_requests(uint32_t max_active) noexcept {
+        // Wire framing floor stays at kMaxActiveRequests (64) because StartupAgreement only folds
+        // active caps > 64; capping below 64 is enforced at admission on rank 0 without risking a
+        // worker-side mesh poison on un-agreed 1..63 overrides.
+        constexpr uint32_t kMinWireB = static_cast<uint32_t>(ds41::kMaxActiveRequests);
+        constexpr uint32_t kMaxWireB = static_cast<uint32_t>(ds41::kMaxSlots);
+        if (max_active <= kMinWireB) {
+            max_active_ctrl_b_ = kMinWireB;
+        } else if (max_active > kMaxWireB) {
+            max_active_ctrl_b_ = kMaxWireB;
+        } else {
+            max_active_ctrl_b_ = max_active;
+        }
+    }
+    uint32_t max_active_requests() const noexcept { return max_active_ctrl_b_; }
 
     static bool valid_ctrl_slot_id(int32_t s) noexcept {
         return s >= 0 && s < ds41::kMaxSlots;
@@ -3961,11 +4236,11 @@ public:
         }
         return true;
     }
-    static bool valid_ctrl_draft_rows_vec(const std::vector<int32_t>& v) noexcept {
-        constexpr int32_t kMaxDraftRows =
-            ds41::runtime::kMaxDecodeBatch * ds41::runtime::kMaxSpecK;
+    bool valid_ctrl_draft_rows_vec(const std::vector<int32_t>& v) const noexcept {
+        const int32_t max_draft_rows =
+            static_cast<int32_t>(max_active_ctrl_b_) * ds41::runtime::kMaxSpecK;
         for (int32_t r : v) {
-            if (r < 0 || r >= kMaxDraftRows) return false;
+            if (r < 0 || r >= max_draft_rows) return false;
         }
         return true;
     }
@@ -3980,6 +4255,11 @@ public:
         if (fc.num_forks < 0 || fc.num_forks > ds41::ctrl::kMaxWireForkBranches) return false;
         for (int32_t i = 0; i < fc.num_forks; ++i) {
             if (!valid_ctrl_slot_id(fc.fork_slot[i])) return false;
+            if (i == 0) {
+                if (fc.fork_len[0] < 1 || fc.fork_len[0] > ds41::ctrl::kMaxWireForkLen) return false;
+            } else if (fc.fork_len[i] != 1) {
+                return false;
+            }
         }
         return true;
     }
@@ -4108,6 +4388,7 @@ public:
                 worker_kv_vmm_cmd_.tx_id == 0u ||
                 (worker_kv_vmm_last_tx_id_ != 0u &&
                  !ds41::ctrl::seq_is_behind(worker_kv_vmm_last_tx_id_, worker_kv_vmm_cmd_.tx_id)) ||
+                (worker_kv_vmm_cmd_.flags & ~kKvVmmFlagValidMask) != 0u ||
                 worker_kv_vmm_cmd_.n_slabs > ds41::kv_vmm::kMaxWireSlabs) {
                 poison_and_abort_ctrl();
                 return WorkerPollStatus::Error;
@@ -4167,7 +4448,7 @@ public:
         if (hdr.op == CMD_SAMPLE_FROM_HIDDEN_BATCH) {
             const uint32_t B = hdr.count;
             if (hdr.flags != 0u || hdr.prompt_total_len != 0u ||
-                !ds41::sync_opt::validate_batch_prefix_sample_count(B, ds41::kMaxActiveRequests)) {
+                !ds41::sync_opt::validate_batch_prefix_sample_count(B, static_cast<int>(max_active_ctrl_b_))) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4193,8 +4474,9 @@ public:
         if (hdr.op == CMD_DRAFT_DSPARK) {
             const uint32_t B = hdr.count;
             const uint32_t K = hdr.flags & kDraftDepthMask;
-            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxActiveRequests) ||
-                K == 0 || K > static_cast<uint32_t>(ds41::runtime::kMaxSpecK)) {
+            if (B == 0 || B > max_active_ctrl_b_ ||
+                K == 0 || K > static_cast<uint32_t>(ds41::runtime::kMaxSpecK) ||
+                !wire_draft_body_blk_valid(hdr.flags, K)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4290,7 +4572,7 @@ public:
                 bool has_tf = false;
                 WireForkCmd tf_cmd{};
                 if (!ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd>::read_inline_trailer(
-                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxActiveRequests)) ||
+                        reader, out_trunc_items, has_tf, tf_cmd, max_active_ctrl_b_) ||
                     !valid_ctrl_trunc_items(out_trunc_items) ||
                     (has_tf && !valid_ctrl_fork_cmd(tf_cmd))) {
                     poisoned_ = true;
@@ -4316,7 +4598,7 @@ public:
         }
         if (hdr.op == CMD_SNAPSHOT_SPEC) {
             const uint32_t B = hdr.count;
-            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
+            if (B == 0 || B > max_active_ctrl_b_) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4333,7 +4615,7 @@ public:
         if (hdr.op == CMD_TRUNCATE_SLOT) {
             const uint32_t C = hdr.count;
             const bool has_inline_fork = (hdr.flags & 1u) != 0u;
-            if ((C == 0u && !has_inline_fork) || C > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
+            if ((C == 0u && !has_inline_fork) || C > max_active_ctrl_b_) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4416,7 +4698,7 @@ public:
             if ((hdr.flags & kFwdFlagInlineSnapshotSpec) != 0u) {
                 uint32_t B_snap = 0u;
                 if (!reader.read_exact(&B_snap, sizeof(uint32_t)) ||
-                    B_snap == 0u || B_snap > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
+                    B_snap == 0u || B_snap > max_active_ctrl_b_) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -4466,7 +4748,7 @@ public:
                 bool has_tf = false;
                 WireForkCmd tf_cmd{};
                 if (!ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd>::read_inline_trailer(
-                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxActiveRequests)) ||
+                        reader, out_trunc_items, has_tf, tf_cmd, max_active_ctrl_b_) ||
                     !valid_ctrl_trunc_items(out_trunc_items) ||
                     (has_tf && !valid_ctrl_fork_cmd(tf_cmd))) {
                     poisoned_ = true;
@@ -4501,7 +4783,21 @@ public:
                     kFwdFlagPrefillSlice | 8u | 16u;
                 if ((hdr.flags & kIncompatiblePairedFlags) != 0u ||
                     !reader.read_exact(&worker_paired_32k_, sizeof(worker_paired_32k_)) ||
-                    !worker_paired_32k_.valid(static_cast<int>(M))) {
+                    !worker_paired_32k_.valid(static_cast<int>(M), max_paired_chunk1_)) {
+                    poisoned_ = true;
+                    return WorkerPollStatus::Error;
+                }
+                const bool p32k_tail_absorbed =
+                    worker_paired_32k_.chunk1_tokens > ds41::paired_32k::kFullChunkTokens;
+                const bool p32k_tail_final_ok = !p32k_tail_absorbed || (
+                    ds41::tp::tp_feature_policy(world_size_).paired_32k_tail_absorb &&
+                    (hdr.flags & 4u) == 0u &&
+                    (hdr.flags & kFwdFlagInlineEngramLookahead) == 0u &&
+                    hdr.prompt_total_len > 0u &&
+                    out_positions[0] >= 0 &&
+                    static_cast<uint64_t>(out_positions[0]) + static_cast<uint64_t>(M) ==
+                        static_cast<uint64_t>(hdr.prompt_total_len));
+                if (!p32k_tail_final_ok) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -4529,7 +4825,7 @@ public:
         }
         if (hdr.op == CMD_BLOCK_VERIFY) {
             const uint32_t N = hdr.count;
-            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxActiveRequests) || !out_bv_reqs) {
+            if (N == 0 || N > max_active_ctrl_b_ || !out_bv_reqs) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4566,7 +4862,7 @@ public:
         }
         if (hdr.op == CMD_EVAL_DSPARK_PROBS) {
             const uint32_t N = hdr.count;
-            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
+            if (N == 0 || N > max_active_ctrl_b_) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4771,6 +5067,96 @@ public:
             vis_dp_guard.committed = true;
             return WorkerPollStatus::CmdVisionEncodeDp;
         }
+        if (hdr.op == CMD_VISION_QUANTUM) {
+            struct VisQuantumGuard {
+                ClusterMesh* self = nullptr;
+                bool committed = false;
+                ~VisQuantumGuard() noexcept {
+                    if (!committed && self) self->abort_after_vision_fault();
+                }
+            } vis_q_guard{this, false};
+            if (!ds41::tp::tp_feature_policy(world_size_).vision_rank1_owner ||
+                rank_ != static_cast<int>(ds41::vision_rank1::kOwnerRank)) {
+                return WorkerPollStatus::Error;
+            }
+            if (!reader.read_exact(&worker_vis_quantum_cmd_, sizeof(worker_vis_quantum_cmd_)) ||
+                !ds41::vision_rank1::validate_cmd(worker_vis_quantum_cmd_) ||
+                hdr.count != worker_vis_quantum_cmd_.seq ||
+                hdr.flags != worker_vis_quantum_cmd_.op ||
+                hdr.prompt_total_len != worker_vis_quantum_cmd_.patch_bytes) {
+                return WorkerPollStatus::Error;
+            }
+            if (worker_vis_quantum_cmd_.patch_bytes > 0u) {
+                worker_vis_encode_patches_bf16_.resize(
+                    static_cast<size_t>(worker_vis_quantum_cmd_.patch_bytes) / sizeof(uint16_t));
+                if (!reader.read_exact(
+                        worker_vis_encode_patches_bf16_.data(),
+                        static_cast<size_t>(worker_vis_quantum_cmd_.patch_bytes))) {
+                    return WorkerPollStatus::Error;
+                }
+            } else {
+                worker_vis_encode_patches_bf16_.clear();
+            }
+            vis_q_guard.committed = true;
+            return WorkerPollStatus::CmdVisionQuantum;
+        }
+        if (hdr.op == CMD_WIDE_FORWARD) {
+            if (wide_verify_limits_.wide_cap <= 0 || worker_wide_tx_pending_ ||
+                hdr.count == 0u || hdr.count > static_cast<uint32_t>(wide_verify_limits_.wide_cap) ||
+                hdr.prompt_total_len != 0u) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            const size_t total_bytes = ds41::wide_verify::wide_forward_wire_bytes(static_cast<size_t>(hdr.count));
+            worker_wide_pkt_.resize(total_bytes);
+            std::memcpy(worker_wide_pkt_.data(), &hdr, sizeof(StepCmdHeader));
+            if (!reader.read_exact(worker_wide_pkt_.data() + sizeof(StepCmdHeader),
+                                   total_bytes - sizeof(StepCmdHeader))) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            std::string werr;
+            if (!ds41::wide_verify::decode_wide_forward(
+                    worker_wide_pkt_.data(), worker_wide_pkt_.size(), wide_verify_limits_,
+                    worker_wide_fwd_hdr_, worker_wide_plan_,
+                    worker_wide_last_seq_, /*require_exact_seq=*/false, /*reject_stale_seq=*/true, &werr)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%d CMD_WIDE_FORWARD decode rejected: %s\n",
+                             rank_, werr.c_str());
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            worker_wide_last_seq_   = worker_wide_fwd_hdr_.seq;
+            worker_wide_tx_pending_ = true;
+            return WorkerPollStatus::CmdWideForward;
+        }
+        if (hdr.op == CMD_WIDE_FINISH) {
+            if (wide_verify_limits_.wide_cap <= 0 || !worker_wide_tx_pending_ ||
+                hdr.count == 0u || hdr.count > static_cast<uint32_t>(wide_verify_limits_.max_runs) ||
+                hdr.prompt_total_len != 0u) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            const size_t total_bytes = ds41::wide_verify::wide_finish_wire_bytes(static_cast<size_t>(hdr.count));
+            worker_wide_pkt_.resize(total_bytes);
+            std::memcpy(worker_wide_pkt_.data(), &hdr, sizeof(StepCmdHeader));
+            if (!reader.read_exact(worker_wide_pkt_.data() + sizeof(StepCmdHeader),
+                                   total_bytes - sizeof(StepCmdHeader))) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            std::string werr;
+            if (!ds41::wide_verify::decode_wide_finish(
+                    worker_wide_pkt_.data(), worker_wide_pkt_.size(),
+                    worker_wide_fin_hdr_, worker_wide_fin_items_,
+                    &worker_wide_plan_, worker_wide_last_seq_, /*require_exact_seq=*/true, &werr)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%d CMD_WIDE_FINISH decode rejected: %s\n",
+                             rank_, werr.c_str());
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            worker_wide_tx_pending_ = false;
+            return WorkerPollStatus::CmdWideFinish;
+        }
         if (hdr.op == CMD_GRAMMAR_MASK) {
             if (hdr.count == 0u || hdr.count > static_cast<uint32_t>(ds41::grammar::kMaxMaskedRows) ||
                 (hdr.flags != 0u && hdr.flags != ds41::grammar::vocab_words(ds41::kVocabSize)) || hdr.prompt_total_len != 0u) {
@@ -4885,8 +5271,70 @@ public:
             return true;
         };
 
+        const bool has_abs_deadline = (recv_deadline_ms > 0);
+        const auto abs_deadline = has_abs_deadline
+            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(recv_deadline_ms))
+            : std::chrono::steady_clock::time_point::max();
+
+        bool draft_part_need_more = false;
+        auto dispatch_cmd = [&](const StepCmdHeader& hdr, auto& reader, bool is_rdma) -> WorkerPollStatus {
+            draft_part_need_more = false;
+            if (hdr.op == CMD_DRAFT_PART_V2) {
+                const auto pst = draft_part_rx_.accept_part(
+                    hdr.count, hdr.flags, hdr.prompt_total_len, max_active_ctrl_b_,
+                    static_cast<uint32_t>(ds41::runtime::kMaxSpecK), kDraftDepthMask,
+                    reader, /*require_exact_end=*/is_rdma);
+                if (pst == ds41::ctrl::DraftPartV2Reassembler::Status::Error) {
+                    poison_and_abort_ctrl();
+                    return WorkerPollStatus::Error;
+                }
+                if (pst == ds41::ctrl::DraftPartV2Reassembler::Status::NeedSecondPart) {
+                    const auto part_dl = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+                    draft_part_rx_.set_deadline(
+                        (has_abs_deadline && abs_deadline < part_dl) ? abs_deadline : part_dl);
+                    draft_part_need_more = true;
+                    return WorkerPollStatus::Timeout;
+                }
+                StepCmdHeader full_hdr{
+                    kCtrlMagic, CMD_DRAFT_DSPARK,
+                    draft_part_rx_.completed_count(), draft_part_rx_.completed_flags(), 0u};
+                ds41::ctrl::SliceByteReader body_reader(
+                    draft_part_rx_.completed_body().data(), draft_part_rx_.completed_body().size());
+                const WorkerPollStatus st = parse_ctrl_cmd_body(
+                    full_hdr, body_reader, out_slot_id, out_spec_k, out_slots, out_tokens, out_positions,
+                    out_sample_params, out_trunc_items, out_has_sp, out_fwd_flags, out_prompt_total_len,
+                    out_bv_reqs, out_proposal_scales_u64, out_fork_cmd, out_snap_slots, out_snap_ks,
+                    out_la_hdr, out_la_tokens, out_sparse_fork, out_has_sparse_fork,
+                    out_p19c_tables, out_p19c_suffix_tbls,
+                    out_p25b_oco_inv_tau, out_p25b_sp_tbls, out_p25b_hfd_masked_slots,
+                    out_has_inline_trunc, out_has_inline_trunc_fork, out_inline_trunc_fork_cmd, out_draft_k);
+                if (st != WorkerPollStatus::CmdDraftDspark || !body_reader.exhausted()) {
+                    poison_and_abort_ctrl();
+                    return WorkerPollStatus::Error;
+                }
+                return st;
+            }
+            if (draft_part_rx_.reject_intervening()) {
+                poison_and_abort_ctrl();
+                return WorkerPollStatus::Error;
+            }
+            const WorkerPollStatus st = parse_ctrl_cmd_body(
+                hdr, reader, out_slot_id, out_spec_k, out_slots, out_tokens, out_positions,
+                out_sample_params, out_trunc_items, out_has_sp, out_fwd_flags, out_prompt_total_len,
+                out_bv_reqs, out_proposal_scales_u64, out_fork_cmd, out_snap_slots, out_snap_ks,
+                out_la_hdr, out_la_tokens, out_sparse_fork, out_has_sparse_fork,
+                out_p19c_tables, out_p19c_suffix_tbls,
+                out_p25b_oco_inv_tau, out_p25b_sp_tbls, out_p25b_hfd_masked_slots,
+                out_has_inline_trunc, out_has_inline_trunc_fork, out_inline_trunc_fork_cmd, out_draft_k);
+            if (is_rdma && st != WorkerPollStatus::Error && !reader.exhausted()) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            return st;
+        };
+
         auto consume_rdma_pkt = [&](const uint8_t* pkt, size_t pkt_len) -> WorkerPollStatus {
-            ctrl_spin_active_ = true;
             last_cmd_tcp_ = false;
             if (roce_prefill_ctrl_ && ds41::prefill_ctrl::is_burst_frame(pkt, pkt_len)) {
                 StepCmdHeader cmd{}; // the first frame begins with it
@@ -4911,32 +5359,26 @@ public:
             ds41::ctrl::SliceByteReader reader(pkt, pkt_len);
             StepCmdHeader hdr{};
             if (!reader.read_exact(&hdr, sizeof(hdr)) || hdr.magic != kCtrlMagic) {
-                poisoned_ = true;
+                poison_and_abort_ctrl();
                 return WorkerPollStatus::Error;
             }
-            const WorkerPollStatus st = parse_ctrl_cmd_body(
-                hdr, reader, out_slot_id, out_spec_k, out_slots, out_tokens, out_positions,
-                out_sample_params, out_trunc_items, out_has_sp, out_fwd_flags, out_prompt_total_len,
-                out_bv_reqs, out_proposal_scales_u64, out_fork_cmd, out_snap_slots, out_snap_ks,
-                out_la_hdr, out_la_tokens, out_sparse_fork, out_has_sparse_fork,
-                out_p19c_tables, out_p19c_suffix_tbls,
-                out_p25b_oco_inv_tau, out_p25b_sp_tbls, out_p25b_hfd_masked_slots,
-                out_has_inline_trunc, out_has_inline_trunc_fork, out_inline_trunc_fork_cmd, out_draft_k);
-            if (st != WorkerPollStatus::Error && !reader.exhausted()) {
-                poisoned_ = true;
-                return WorkerPollStatus::Error;
-            }
-            return st;
+            ctrl_spin_active_ = ds41::ctrl::next_ctrl_spin_active(ctrl_spin_active_, hdr.op);
+            return dispatch_cmd(hdr, reader, /*is_rdma=*/true);
         };
-
-        const bool has_abs_deadline = (recv_deadline_ms > 0);
-        const auto abs_deadline = has_abs_deadline
-            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(recv_deadline_ms))
-            : std::chrono::steady_clock::time_point::max();
 
         bool zero_timeout_probed = false;
         for (;;) {
-            if (has_abs_deadline && std::chrono::steady_clock::now() >= abs_deadline) {
+            const auto loop_now = std::chrono::steady_clock::now();
+            if (draft_part_rx_.timed_out(loop_now)) {
+                poison_and_abort_ctrl();
+                return WorkerPollStatus::Error;
+            }
+            if (has_abs_deadline && loop_now >= abs_deadline) {
+                if (draft_part_rx_.has_pending()) {
+                    draft_part_rx_.reset();
+                    poison_and_abort_ctrl();
+                    return WorkerPollStatus::Error;
+                }
                 ctrl_spin_active_ = false;
                 return WorkerPollStatus::Timeout;
             }
@@ -4946,7 +5388,9 @@ public:
                 size_t pkt_len = 0u;
                 const int rrc = poll_rdma_ctrl(&pkt, &pkt_len);
                 if (rrc > 0) {
-                    return consume_rdma_pkt(pkt, pkt_len);
+                    const WorkerPollStatus st = consume_rdma_pkt(pkt, pkt_len);
+                    if (draft_part_need_more) continue;
+                    return st;
                 }
                 if (rrc < 0) {
                     abort_after_rdma_ctrl_fault("while reading a command");
@@ -4959,7 +5403,6 @@ public:
             // transaction can hang unboundedly. Under DS41_KV_VMM=0, keep stock unbounded read_exact
             // parity for large payloads (e.g. 160 MiB vision frames).
             if (rdma_ctrl_sync_.can_read_tcp() && ctrl_rx_buf_.has_buffered()) {
-                ctrl_spin_active_ = true;
                 const auto vmm_dl = kv_vmm_enabled_
                     ? (std::chrono::steady_clock::now() +
                        std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs))
@@ -4973,7 +5416,8 @@ public:
                           sizeof(StepCmdHeader));
                 StepCmdHeader hdr{};
                 if (!reader.read_exact(&hdr, sizeof(hdr))) {
-                    if (reader.timed_out() || kv_vmm_enabled_) {
+                    if (reader.timed_out() || kv_vmm_enabled_ || draft_part_rx_.has_pending()) {
+                        draft_part_rx_.reset();
                         poison_and_abort_ctrl();
                         return WorkerPollStatus::Error;
                     }
@@ -4984,13 +5428,14 @@ public:
                     poison_and_abort_ctrl();
                     return WorkerPollStatus::Error;
                 }
+                ctrl_spin_active_ = ds41::ctrl::next_ctrl_spin_active(ctrl_spin_active_, hdr.op);
                 // Once the 20-byte header is intact, select a bounded opcode-specific body deadline
                 // (60s for legacy TCP vision payloads even when VMM is enabled, 30s for RoCE vision
                 // metadata and the forward of a picture chunk, 15s for all other control commands) tightened against any genuinely
                 // earlier active transaction deadline (`has_abs_deadline`). A DS41_VISION_DP worker
                 // gets the full fanout budget: rank 0 sends the patches to one worker after another.
                 const int64_t body_timeout_ms =
-                    hdr.op == CMD_VISION_ENCODE_DP
+                    (hdr.op == CMD_VISION_ENCODE_DP || hdr.op == CMD_VISION_QUANTUM)
                         ? static_cast<int64_t>(ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs) :
                     ((hdr.op == CMD_VISION_CHUNK && hdr.prompt_total_len == 0u) ||
                      (hdr.op == CMD_VISION_ENCODE && hdr.flags == ds41::vision_tp::kVisionEncodeFlagNone))
@@ -5027,14 +5472,9 @@ public:
                     continue;
                 }
                 last_cmd_tcp_ = true;
-                return parse_ctrl_cmd_body(
-                    hdr, reader, out_slot_id, out_spec_k, out_slots, out_tokens, out_positions,
-                    out_sample_params, out_trunc_items, out_has_sp, out_fwd_flags, out_prompt_total_len,
-                    out_bv_reqs, out_proposal_scales_u64, out_fork_cmd, out_snap_slots, out_snap_ks,
-                    out_la_hdr, out_la_tokens, out_sparse_fork, out_has_sparse_fork,
-                    out_p19c_tables, out_p19c_suffix_tbls,
-                    out_p25b_oco_inv_tau, out_p25b_sp_tbls, out_p25b_hfd_masked_slots,
-                    out_has_inline_trunc, out_has_inline_trunc_fork, out_inline_trunc_fork_cmd, out_draft_k);
+                const WorkerPollStatus st = dispatch_cmd(hdr, reader, /*is_rdma=*/false);
+                if (draft_part_need_more) continue;
+                return st;
             }
 
             // 3. Active spin phase (userspace RDMA CQ poll + periodic non-blocking TCP fill)
@@ -5057,7 +5497,12 @@ public:
                         size_t pkt_len = 0u;
                         const int rrc = poll_rdma_ctrl(&pkt, &pkt_len);
                         if (rrc > 0) {
-                            return consume_rdma_pkt(pkt, pkt_len);
+                            const WorkerPollStatus st = consume_rdma_pkt(pkt, pkt_len);
+                            if (draft_part_need_more) {
+                                woke = true;
+                                break;
+                            }
+                            return st;
                         }
                         if (rrc < 0) {
                             abort_after_rdma_ctrl_fault("while reading a command");
@@ -5072,7 +5517,8 @@ public:
                             break;
                         }
                         if (tr < 0) {
-                            if (kv_vmm_enabled_) {
+                            if (kv_vmm_enabled_ || draft_part_rx_.has_pending()) {
+                                draft_part_rx_.reset();
                                 poison_and_abort_ctrl();
                                 return WorkerPollStatus::Error;
                             }
@@ -5119,7 +5565,8 @@ public:
             int rdma_idx = -1;
             const bool can_read_tcp = rdma_ctrl_sync_.can_read_tcp();
             const bool monitor_tcp_disconnect =
-                kv_vmm_enabled_ || (!can_read_tcp && tcp_sync_deadline_.time_since_epoch().count() != 0);
+                kv_vmm_enabled_ || draft_part_rx_.has_pending() ||
+                (!can_read_tcp && tcp_sync_deadline_.time_since_epoch().count() != 0);
             if (rank0_ctrl_fd_ >= 0 && (can_read_tcp || monitor_tcp_disconnect)) {
                 tcp_idx = nfds;
                 pfds[nfds].fd = rank0_ctrl_fd_;
@@ -5141,7 +5588,9 @@ public:
                 size_t pkt_len = 0u;
                 const int rrc = r0_link->try_poll_ctrl_recv(rdma_ctrl_sync_.rdma_rx_seq, &pkt, &pkt_len);
                 if (rrc > 0) {
-                    return consume_rdma_pkt(pkt, pkt_len);
+                    const WorkerPollStatus st = consume_rdma_pkt(pkt, pkt_len);
+                    if (draft_part_need_more) continue;
+                    return st;
                 }
                 if (rrc < 0) {
                     abort_after_rdma_ctrl_fault("while reading a command");
@@ -5168,7 +5617,11 @@ public:
                     const uint8_t* pkt = nullptr;
                     size_t pkt_len = 0u;
                     const int rrc = poll_rdma_ctrl(&pkt, &pkt_len);
-                    if (rrc > 0) return consume_rdma_pkt(pkt, pkt_len);
+                    if (rrc > 0) {
+                        const WorkerPollStatus st = consume_rdma_pkt(pkt, pkt_len);
+                        if (draft_part_need_more) break;
+                        return st;
+                    }
                     if (rrc < 0) {
                         abort_after_rdma_ctrl_fault("while reading a command");
                         return WorkerPollStatus::Error;
@@ -5179,6 +5632,10 @@ public:
                         const auto now = std::chrono::steady_clock::now();
                         if (!can_read_tcp && tcp_sync_deadline_.time_since_epoch().count() != 0 &&
                             now >= tcp_sync_deadline_) {
+                            poison_and_abort_ctrl();
+                            return WorkerPollStatus::Error;
+                        }
+                        if (draft_part_rx_.timed_out(now)) {
                             poison_and_abort_ctrl();
                             return WorkerPollStatus::Error;
                         }
@@ -5221,7 +5678,8 @@ public:
                         if (can_read_tcp && tcp_idx >= 0 && (pfds[tcp_idx].revents & (POLLIN | POLLHUP)) != 0) {
                             const int tr = ctrl_rx_buf_.try_fill_nonblocking(rank0_ctrl_fd_);
                             if (tr < 0) {
-                                if (kv_vmm_enabled_) {
+                                if (kv_vmm_enabled_ || draft_part_rx_.has_pending()) {
+                                    draft_part_rx_.reset();
                                     poison_and_abort_ctrl();
                                     return WorkerPollStatus::Error;
                                 }
@@ -5245,21 +5703,31 @@ public:
             }
             int pr = 0;
             const bool has_tcp_sync_dl = (!can_read_tcp && tcp_sync_deadline_.time_since_epoch().count() != 0);
+            const bool has_draft_part_dl =
+                draft_part_rx_.has_pending() && draft_part_rx_.deadline().time_since_epoch().count() != 0;
             for (;;) {
                 const auto now = std::chrono::steady_clock::now();
                 if (has_tcp_sync_dl && now >= tcp_sync_deadline_) {
                     poison_and_abort_ctrl();
                     return WorkerPollStatus::Error;
                 }
+                if (draft_part_rx_.timed_out(now)) {
+                    poison_and_abort_ctrl();
+                    return WorkerPollStatus::Error;
+                }
                 int poll_wait_ms = -1;
                 bool used_zero_probe = false;
-                if (has_poll_deadline || has_tcp_sync_dl) {
+                if (has_poll_deadline || has_tcp_sync_dl || has_draft_part_dl) {
                     auto eff_dl = poll_deadline;
                     if (has_tcp_sync_dl && (!has_poll_deadline || tcp_sync_deadline_ < eff_dl)) {
                         eff_dl = tcp_sync_deadline_;
                     }
+                    if (has_draft_part_dl && (eff_dl == std::chrono::steady_clock::time_point::max() ||
+                                              draft_part_rx_.deadline() < eff_dl)) {
+                        eff_dl = draft_part_rx_.deadline();
+                    }
                     if (now >= eff_dl) {
-                        if (has_tcp_sync_dl && now >= tcp_sync_deadline_) {
+                        if ((has_tcp_sync_dl && now >= tcp_sync_deadline_) || draft_part_rx_.timed_out(now)) {
                             poison_and_abort_ctrl();
                             return WorkerPollStatus::Error;
                         }
@@ -5308,7 +5776,8 @@ public:
             if (can_read_tcp && tcp_idx >= 0 && (pfds[tcp_idx].revents & (POLLIN | POLLHUP)) != 0) {
                 const int tr = ctrl_rx_buf_.try_fill_nonblocking(rank0_ctrl_fd_);
                 if (tr < 0) {
-                    if (kv_vmm_enabled_) {
+                    if (kv_vmm_enabled_ || draft_part_rx_.has_pending()) {
+                        draft_part_rx_.reset();
                         poison_and_abort_ctrl();
                         return WorkerPollStatus::Error;
                     }
@@ -5346,6 +5815,8 @@ public:
             }
         }
         pending_trunc_.clear();
+        draft_part_rx_.reset();
+        draft_part_v2_tx_seq_ = 0ULL;
         for (int r = 0; r < ds41::kWorldSize; ++r) {
             if (worker_ctrl_fds_[static_cast<size_t>(r)] >= 0) {
                 ::close(worker_ctrl_fds_[static_cast<size_t>(r)]);
@@ -6343,7 +6814,7 @@ private:
             ring_ops_pending_ = false;
         }
         if (ring_proxy_.is_running() && (need_sync || ring_proxy_.direct_mr_active())) {
-            if (!ring_proxy_.wait_direct_sends_drained(5000u)) {
+            if (!ring_proxy_.wait_direct_sends_drained(ds41::comm::ring_op_timeout_ms(link_guard_))) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%d FATAL: timed out draining direct ring send CQEs\n", rank_);
                 if (poison_on_fault) {
@@ -6636,7 +7107,7 @@ private:
 #endif
             } else {
 #if defined(DS41_RING_HAS_1CTA_FASTPATH)
-                if (cnt <= 10240u) {
+                if (ds41::comm::ring_use_1cta_f32_reduce(cnt, ring_1cta_policy_)) {
                     // Audit P1 fix: pass nullptr for self_f32 on in-place reduction to avoid __restrict__ aliasing UB.
                     ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                         ds41::comm::ds41_ring_wait_and_reduce4_f32_1cta_kernel<decltype(w)::value><<<1, 512, 0, stream>>>(
@@ -6705,8 +7176,11 @@ private:
         bool* out_executed
     ) {
         if (out_executed) *out_executed = false;
+        const int fused_wide_cap = tp_policy_.wide_mhc_epilogue
+            ? ds41::pdl_epilogue::kFusedEpilogueWideMaxM
+            : ds41::pdl_epilogue::kFusedEpilogueMaxM;
         if (!pdl_epilogue_enabled_ || !ds41::comm::ring_world_supported(world_size_) ||
-            !ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) ||
+            !ds41::pdl_epilogue::fused_epilogue_enabled_for_m_wide(M, fused_wide_cap) ||
             H != ds41::kHiddenSize || !d_self_f32 || !ring_direct_active() || poisoned_) {
             return true;
         }
@@ -7134,7 +7608,7 @@ private:
         cudaStream_t stream
     ) {
         if (!pdl_epilogue_enabled_ || world_size_ != 4 ||
-            !ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) ||
+            !ds41::pdl_epilogue::fused_epilogue_enabled_for_m_wide(M, ds41::pdl_epilogue::kFusedEpilogueWideMaxM) ||
             H != ds41::kHiddenSize || !ring_direct_active() || poisoned_) {
             return false;
         }
@@ -7354,7 +7828,7 @@ private:
                 ds41::comm::ds41_ring_unpack_bf16ag_vec_kernel<decltype(w)::value><<<wait_blocks, 256, 0, stream>>>(
                     d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 0ull, d_ds);
             });
-        } else if (num_elems <= 10240u && !mesh3_2wave) {
+        } else if (ds41::comm::ring_use_1cta_f32_reduce(num_elems, ring_1cta_policy_) && !mesh3_2wave) {
             ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                 ds41::comm::ds41_ring_wait_and_reduce4_f32_1cta_kernel<decltype(w)::value><<<1, 512, 0, stream>>>(
                     d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds, nullptr,
@@ -7410,8 +7884,11 @@ private:
         cudaStream_t stream,
         bool mesh3_2wave = false // the op was MESH3_2WAVE_F32_1HOP
     ) {
+        const int fused_wide_cap = tp_policy_.wide_mhc_epilogue
+            ? ds41::pdl_epilogue::kFusedEpilogueWideMaxM
+            : ds41::pdl_epilogue::kFusedEpilogueMaxM;
         if (!pdl_epilogue_enabled_ || !ds41::comm::ring_world_supported(world_size_) ||
-            !ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) ||
+            !ds41::pdl_epilogue::fused_epilogue_enabled_for_m_wide(M, fused_wide_cap) ||
             H != ds41::kHiddenSize || !ring_direct_active() || poisoned_) {
             return false;
         }
@@ -7765,7 +8242,7 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
 
-        if (elems_per_rank <= 20480u) {
+        if (ds41::comm::ring_use_1cta_bf16_ag(elems_per_rank, ring_1cta_policy_)) {
             ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                 ds41::comm::ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel<decltype(w)::value><<<1, 512, 0, stream>>>(
                     d_ctrl, d_out_all,
@@ -7984,7 +8461,7 @@ private:
                 static_cast<uint64_t>(pad_zero_start),
                 static_cast<uint64_t>(pad_zero_count),
                 d_local_q_f32,
-                20000000u,
+                ds41::comm::kGpuDirectRingDefaultSendCreditSpins,
                 eff_pad_rank_mask,
                 seq_offset);
         });
@@ -8459,7 +8936,7 @@ private:
             }
 
 #if defined(DS41_RING_HAS_1CTA_FASTPATH)
-            if (cnt <= 20480u) {
+            if (ds41::comm::ring_use_1cta_bf16_ag(cnt, ring_1cta_policy_)) {
                 ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                     ds41::comm::ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel<decltype(w)::value><<<1, 512, 0, stream>>>(
                         d_ctrl, d_out_all + off,
@@ -8569,7 +9046,7 @@ private:
 #if defined(DS41_RING_HAS_1CTA_BYTES_FASTPATH)
         // Ultra-low-latency 1-CTA byte AllGather fast-path (<= 32 KiB/rank:
         // covers DSpark <= 256 B, BlockVerify 6 KiB, and TP4 Indexer 24 KiB!).
-        if (num_chunks == 1u && !on_wire && ds41::comm::ring_use_1cta_bytes_fastpath(quarter_bytes)) {
+        if (num_chunks == 1u && !on_wire && ds41::comm::ring_use_1cta_bytes_fastpath(quarter_bytes, ring_1cta_policy_)) {
             const unsigned int thr = ds41::comm::ring_1cta_bytes_threads(quarter_bytes);
             ds41::comm::ds41_ring_stage_and_signal_bytes_1cta_kernel<<<1, thr, 0, stream>>>(
                 d_ctrl, d_in_u8, static_cast<uint64_t>(quarter_bytes), flags, d_ds);
@@ -11142,6 +11619,10 @@ private:
     ds41::ctrl::RdmaCtrlSyncState rdma_ctrl_sync_{};
     ds41::ctrl::CtrlRxBuffer ctrl_rx_buf_{};
     ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd> pending_trunc_{};
+    uint32_t max_active_ctrl_b_ = static_cast<uint32_t>(ds41::kMaxActiveRequests);
+    uint64_t draft_part_v2_tx_seq_ = 0ULL;
+    std::vector<uint8_t> tx_draft_part_buf_;
+    ds41::ctrl::DraftPartV2Reassembler draft_part_rx_{};
     std::vector<uint8_t> tx_sync_buf_;
     bool profile_skew_ = false;
     uint64_t skew_ar_calls_ = 0;
@@ -11157,6 +11638,7 @@ private:
     ds41::vision_roce::WireVisionRoceHeader worker_vis_encode_roce_hdr_{};
     std::vector<uint16_t> worker_vis_encode_patches_bf16_;
     std::vector<ds41::vision_dp::WireVisionEncodeHeader> worker_vis_dp_batch_;
+    ds41::vision_rank1::WireVisionQuantumCmd worker_vis_quantum_cmd_{};
     uint32_t worker_vis_chunk_seq_ = 0u;
     uint32_t worker_fwd_vis_seq_   = 0u;
     WireNvmeKvCmd worker_nvme_kv_{};
@@ -11165,11 +11647,20 @@ private:
     std::vector<int32_t> worker_kv_vmm_slabs_;
     WirePrefillSlice worker_prefill_slice_{};
     WirePaired32k worker_paired_32k_{};
+    int max_paired_chunk1_ = ds41::paired_32k::kFullChunkTokens;
     WireLayerMajor worker_layer_major_{};
     ds41::cold_shield::Rows worker_cold_shield_{};
     std::vector<WireSampleParams> worker_wire_sp_;
     std::vector<ds41::grammar::MaskedRow> worker_masked_rows_;
     std::vector<uint32_t> worker_masks_;
+    ds41::wide_verify::WidePlanLimits              wide_verify_limits_{};
+    std::vector<uint8_t>                           worker_wide_pkt_;
+    ds41::wide_verify::WideForwardHeader           worker_wide_fwd_hdr_{};
+    ds41::wide_verify::WidePlan                    worker_wide_plan_{};
+    ds41::wide_verify::WideFinishHeader            worker_wide_fin_hdr_{};
+    std::vector<ds41::wide_verify::WideFinishItem> worker_wide_fin_items_;
+    uint64_t                                       worker_wide_last_seq_   = 0u;
+    bool                                           worker_wide_tx_pending_ = false;
     PinnedHostBuf<float> h_ar_buf_;
     PinnedHostBuf<float> h_ar_pair_;
     // Zero-Copy GPU-Polled Direct-4 RoCE Ring (36/12/3 MiB 1-chunk slots!)
@@ -11204,6 +11695,7 @@ private:
     size_t                             ring_slot_max_elems_     = kRingSlotRxBytes / sizeof(float);
     size_t                             ring_rsbal_min_bytes_    = ds41::comm::kGpuDirectRingRsbalMinBytes;
     size_t                             ring_pairwise_min_bytes_ = ds41::comm::kGpuDirectRingPairwiseMinBytes;
+    ds41::comm::Ring1CtaPolicy         ring_1cta_policy_{};
     size_t                             roce_chunk_bytes_        = 12u * 1024u * 1024u;
     size_t                             tp3_ag_chunk_bytes_      = 0u;
     ds41::comm::Ring4AgConfig          ring4_ag_{};

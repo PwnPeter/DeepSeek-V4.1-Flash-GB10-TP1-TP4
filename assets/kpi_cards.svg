@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="920" height="164" viewBox="0 0 920 164">
-  <title>Prompt 80K: 15,824 tok/s (TP4) &#183; Decode 1u: 87.3 prose / 169.7 code &#183; Decode 8u: 561.9 tok/s &#183; 100K Context: 83.9 tok/s</title>
+  <title>Prompt 80K: 16,280 tok/s (TP4) &#183; Decode 1u: 87.6 prose / 178.8 greedy / 166.6 sampled &#183; Decode 8u: 577.7 tok/s &#183; 100K Context: 86.0 tok/s</title>
   <g fill="#161b22" stroke="#30363d" stroke-width="1">
     <rect x="0.5" y="6.5" width="218" height="151" rx="12"/>
     <rect x="234.5" y="6.5" width="218" height="151" rx="12"/>
@@ -14,22 +14,22 @@
       <text x="720" y="34">100K Context (TP4)</text>
     </g>
     <g font-size="31" font-weight="700" fill="#f0f6fc">
-      <text x="18" y="77">15,824<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="252" y="77">87.3<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="486" y="77">561.9<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="720" y="77">83.9<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="18" y="77">16,280<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="252" y="77">87.6<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="486" y="77">577.7<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="720" y="77">86.0<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
     </g>
     <g font-size="11.5" font-weight="500" fill="#3fb950">
-      <text x="18" y="109">15,040 @ 138.7K &#183; +5.5%</text>
-      <text x="252" y="109">169.7 code &#183; 179.7 greedy</text>
-      <text x="486" y="109">C4: 384.2 (+12.0% vs stock)</text>
-      <text x="720" y="109">4&#215;100K: 270.5 (4/4) &#183; 0 ULP</text>
+      <text x="18" y="109">15,553 @ 138.7K &#183; +3.4%</text>
+      <text x="252" y="109">178.8 greedy &#183; 166.6 sampled</text>
+      <text x="486" y="109">+14.1% vs upstream &#183; C4 380.7</text>
+      <text x="720" y="109">4&#215;100K: 278.9 (4/4) &#183; 0 ULP</text>
     </g>
     <g font-size="10.5" font-weight="500" fill="#58a6ff">
-      <text x="18" y="132">TP3 12,254 &#183; TP2 7,748 &#183; TP1 3,150</text>
-      <text x="252" y="132">TP3 123.8 &#183; TP2 89.2 &#183; TP1 22.2</text>
-      <text x="486" y="132">TP3 404.3 &#183; TP2 209.1 &#183; TP1 42.2</text>
-      <text x="720" y="132">TP3 62.1 &#183; TP2 37.7 &#183; TP1 10.5</text>
+      <text x="18" y="132">TP3 12,452 &#183; TP2 7,710 &#183; TP1 3,667</text>
+      <text x="252" y="132">TP3 129.9 &#183; TP2 88.3 &#183; TP1 22.2</text>
+      <text x="486" y="132">TP3 397.1 &#183; TP2 225.5 &#183; TP1 32.9</text>
+      <text x="720" y="132">TP3 64.9 &#183; TP2 40.0 &#183; TP1 11.3</text>
     </g>
   </g>
 </svg>

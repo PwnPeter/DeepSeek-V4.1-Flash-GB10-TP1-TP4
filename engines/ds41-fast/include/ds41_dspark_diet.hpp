@@ -119,7 +119,7 @@ inline bool can_use_dspark_direct_mr_1wave(
            wave_sync_ready &&
            select_op_hook_ready &&
            finish_ar_hook_ready &&
-           (M >= 1 && M <= 128) &&
+           (M >= 1 && M <= ds41::kMaxVerifyRows) &&
            (H == ds41::kHiddenSize);
 }
 

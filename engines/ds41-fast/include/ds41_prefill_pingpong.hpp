@@ -70,10 +70,11 @@ inline constexpr int32_t kDefaultSmReserveComm    = 4;     // GB10 receipt: 44 S
 inline constexpr int32_t kMaxSmReserveComm        = 16;
 inline constexpr int32_t kDefaultW2Bands          = 4;     // 4 x 1280 cols = 5120
 inline constexpr int32_t kMinPingPongChunkTokens  = 3584;  // Minimum eligible chunk for explicit Mode 1/2/4 & DAG builder
-inline constexpr int32_t kAutoPingPongMinTokens   = 7168;  // Unified with kGlpPingPongMinTokens: Mode 0 beats Mode 1 at 4K by -42..-62ms under CQSP-64 + Direct-MR; Mode 4 wins for M >= 8193!
+inline constexpr int32_t kAutoPingPongMinTokens   = 7168;  // Unified with kGlpPingPongMinTokens: Mode 0 beats Mode 1 at 4K by -42..-62ms under CQSP-64 + Direct-MR; Mode 4 wins from M >= 8704 (single-chunk TP4) / 8193 (paired 32K & W<=3)
 // With an active GLP vector. On four nodes, ping-pong loses 9 % at 3.9K rows and gains 5 % at 7.9K and 9-10 % from 16K.
 inline constexpr int32_t kGlpPingPongMinTokens    = 7168;
-inline constexpr int32_t kHybrid16kMinTokens      = 8193;  // Mode 4 Hybrid-16K default threshold (M >= 8193)
+inline constexpr int32_t kHybrid16kMinTokens      = 8193;  // Mode 4 Hybrid-16K default threshold (paired 32K / W<=3)
+inline constexpr int32_t kTp4SingleChunkHybrid16kMinTokens = 8704; // Single-chunk TP4 auto crossover (8K + template/tool overhead stays Mode 1)
 inline constexpr int32_t kScaleTileAlignRows      = 128;   // cuBLASLt 128x4 UE8M0 tile height
 inline constexpr int32_t kSpWoA2aRowBytes         = 2112;  // 2048 FP8 + 64 UE8M0 scales
 inline constexpr int32_t kSingleBatchMoeAgRowBytes = 5328; // No alignment pad on the legacy path
@@ -216,13 +217,15 @@ struct PingPongConfig {
     int32_t      sm_reserve_comm        = kDefaultSmReserveComm; // 8
     int32_t      w2_num_bands           = kDefaultW2Bands;   // 4
     int32_t      min_pingpong_tokens    = kMinPingPongChunkTokens; // Minimum eligible chunk for explicit Mode 1/2/4 (lowerable for unit tests)
-    int32_t      auto_min_pingpong_tokens = kAutoPingPongMinTokens; // Mode 1 for 7168 <= M <= 8192, Mode 4 for M >= 8193 (live 4-Spark A/B verified)
+    int32_t      auto_min_pingpong_tokens = kAutoPingPongMinTokens; // Mode 1 for 7168..8703 (TP4 single-chunk) / 7168..8192 (W<=3), Mode 4 above
     bool         sp_active              = true;
     uint64_t     worst_rank_free_mib    = 16384;
     uint64_t     hard_ram_floor_mib     = kHardMinFreeRamMiB; // 8192 MiB hard floor
     PingPongMode requested_mode         = PingPongMode::kAuto;
     bool         hybrid_16k_w1w3        = true; // Default ON: DS41_PREFILL_HYBRID_16K_W1W3=0 to disable
-    int32_t      hybrid_16k_min_tokens  = kHybrid16kMinTokens; // Mode 4 beats Mode 0/1 from M >= 8193 (10K..16K), while Mode 1 wins 7168..8192!
+    int32_t      hybrid_16k_min_tokens  = kHybrid16kMinTokens; // Base Mode 4 threshold (paired 32K / W<=3 / explicit override)
+    bool         hybrid_16k_min_explicit = false; // True when DS41_PREFILL_HYBRID_16K_MIN_M was explicitly parsed
+    bool         paired_32k_chunk       = false; // True inside paired-32K chunk validation/selection (keeps 8193 admission)
     bool         h16_asym_split         = true;  // Asymmetric (Ma=9344, Mb=7040 @ 16K) to hide WAIT_moe_ag_B!
     int32_t      h16_ma_tokens          = 0;     // Optional explicit Ma override (DS41_H16_MA_TOKENS, 0=auto)
     bool         runtime_checks_scratch = false;
@@ -256,7 +259,10 @@ struct PingPongConfig {
         if (const char* e = std::getenv("DS41_PREFILL_HYBRID_16K_MIN_M")) {
             if (e[0] != '\0') {
                 const int v = std::atoi(e);
-                if (v >= 256) cfg.hybrid_16k_min_tokens = v;
+                if (v >= 256) {
+                    cfg.hybrid_16k_min_tokens = v;
+                    cfg.hybrid_16k_min_explicit = true;
+                }
             }
         }
         if (const char* e = std::getenv("DS41_H16_ASYM_SPLIT")) {
@@ -291,6 +297,20 @@ struct PingPongConfig {
     int32_t overlap_compute_sms() const noexcept {
         const int32_t r = std::max<int32_t>(0, std::min<int32_t>(sm_reserve_comm, sm_count - 1));
         return std::max<int32_t>(1, sm_count - r);
+    }
+
+    // Effective auto Mode 1 -> Mode 4 threshold:
+    //   - Single-chunk TP4 auto uses 8704 so real 8K prompts with chat template /
+    //     system / tool headers (8193..8703) keep Mode 1's 1x W2 expert weight read
+    //     and sub_nt=2 L2-hot accumulators.
+    //   - Paired-32K chunks (second chunk >= 8193), W=1..3, explicit env overrides,
+    //     and direct hybrid_16k_min_tokens overrides keep hybrid_16k_min_tokens.
+    int32_t effective_hybrid_16k_min_tokens() const noexcept {
+        if (hybrid_16k_min_explicit || paired_32k_chunk || world_size != kWorldSize ||
+            hybrid_16k_min_tokens != kHybrid16kMinTokens) {
+            return hybrid_16k_min_tokens;
+        }
+        return kTp4SingleChunkHybrid16kMinTokens;
     }
 };
 
@@ -418,6 +438,11 @@ inline MicrobatchSplit compute_h16_asymmetric_split(
     int32_t target_ma = (explicit_ma > 0)
         ? ((explicit_ma / align) * align)
         : (((total_tokens * 563) / 1000) / align) * align;
+    // Keep absorbed final-chunk tails (16384 < M <= 16640 on TP4) inside Half B so Ma stays
+    // pinned at 9216 (Ma_sp = 2304 = 18 exact 128-row tiles, 1 Engram dedup chunk, 0 extra PP scratch).
+    if (explicit_ma <= 0 && world == kWorldSize && total_tokens > 16384 && target_ma > 9216) {
+        target_ma = 9216;
+    }
     if (target_ma > max_ma) target_ma = max_ma;
     if (target_ma < sym.a_tokens) target_ma = sym.a_tokens;
 
@@ -452,6 +477,76 @@ inline MicrobatchSplit compute_h16_asymmetric_split(
     s.even_aligned = ((chosen_ma & 1) == 0) && ((mb & 1) == 0);
     s.sp4_aligned  = ((chosen_ma & 3) == 0) && ((mb & 3) == 0);
     s.tile128_ok   = ((chosen_ma % align) == 0) && ((mb % align) == 0);
+    s.valid        = true;
+    return s;
+}
+
+// Asymmetric (Ma > Mb) split for TP4 Mode 1 (kAttnPingPongUnifiedMoe, M >= 7168) to hide
+// COMM6 (B sp_moe_ag) behind Half-A shared_w1w3 + overlapped Half-A CSR histogram while
+// aligning Ma_sp = Ma / 4 to exact 128-row dense tiles (Ma % 512 == 0).
+// Guarantees Mb >= 2560 so Half-B Attention (~2.9 ms) hides COMM4 (A sp_moe_ag, ~1.0 ms)
+// with >2.5x margin, and enforces identical Direct-MR / 2:1 comp_kv / skip_h4b invariants.
+// At M=8208 (8K longctx): Ma=5632 (Ma_sp=1408 = 11x128), Mb=2576 (Mb_sp=644), dropping
+// exposed WAIT_moe_ag_B from ~8.1 ms -> ~0 ms across 20 encoder layers.
+inline constexpr int32_t kMode1AsymMinB = 2560;
+inline constexpr int32_t kMode1AsymTileAlign = 512; // Ma_sp = Ma / 4 is a multiple of 128
+
+inline MicrobatchSplit compute_mode1_asymmetric_split(
+    int32_t total_tokens,
+    bool sp_active = true,
+    int32_t min_tokens = kMinPingPongChunkTokens,
+    size_t max_moe_ag_q_bytes = kSlotBytesPerRound,
+    int32_t world = kWorldSize
+) noexcept {
+    const MicrobatchSplit sym = compute_microbatch_split(total_tokens, sp_active, min_tokens, world);
+    if (!sym.valid || !sp_active || world != kWorldSize || total_tokens < kAutoPingPongMinTokens) {
+        return sym;
+    }
+    const int32_t align = kMode1AsymTileAlign;
+    const int32_t sp_world = tp::sp_layout_world(world);
+    const int32_t max_q_rows = static_cast<int32_t>(
+        max_moe_ag_q_bytes / static_cast<size_t>(kSpMoeAgRowBytes));
+    const int32_t max_ma_rdma = ((max_q_rows * sp_world) / align) * align;
+    const int32_t max_ma_mb   = ((total_tokens - kMode1AsymMinB) / align) * align;
+    const int32_t max_ma      = std::min(max_ma_rdma, max_ma_mb);
+    if (max_ma <= sym.a_tokens) {
+        return sym;
+    }
+    int32_t target_ma = (((total_tokens * 688) / 1000) / align) * align;
+    if (target_ma > max_ma) target_ma = max_ma;
+    if (target_ma < sym.a_tokens) target_ma = sym.a_tokens;
+
+    auto legal_ma = [&](int32_t ma) noexcept -> bool {
+        const int32_t mb = total_tokens - ma;
+        if (ma < 1024 || mb < kMode1AsymMinB) return false;
+        if ((ma % align) != 0) return false;
+        const int32_t ma_sp = static_cast<int32_t>(tp::sp_stride(ma, sp_world));
+        const int32_t mb_sp = static_cast<int32_t>(tp::sp_stride(mb, sp_world));
+        if ((ma_sp & 1) != 0) return false;
+        if ((total_tokens % 8) == 0 && (mb_sp & 1) != 0) return false;
+        if (2 * ma_sp > ma || 2 * mb_sp > mb) return false;
+        if ((sp_world - 1) * mb_sp > mb) return false;
+        return true;
+    };
+
+    int32_t chosen_ma = target_ma;
+    while (chosen_ma > sym.a_tokens && !legal_ma(chosen_ma)) {
+        chosen_ma -= align;
+    }
+    if (chosen_ma <= sym.a_tokens || !legal_ma(chosen_ma)) {
+        return sym;
+    }
+
+    MicrobatchSplit s{};
+    const int32_t mb = total_tokens - chosen_ma;
+    s.total_tokens = total_tokens;
+    s.a_offset     = 0;
+    s.a_tokens     = chosen_ma;
+    s.b_offset     = chosen_ma;
+    s.b_tokens     = mb;
+    s.even_aligned = ((chosen_ma & 1) == 0) && ((mb & 1) == 0);
+    s.sp4_aligned  = ((chosen_ma & 3) == 0) && ((mb & 3) == 0);
+    s.tile128_ok   = ((chosen_ma % kScaleTileAlignRows) == 0) && ((mb % kScaleTileAlignRows) == 0);
     s.valid        = true;
     return s;
 }
@@ -630,10 +725,15 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         if (cfg.world_size == 3 && cand == PingPongMode::kFullPingPong) return false;
         MicrobatchSplit cand_split = res.split;
         int32_t mb_ov = 0;
-        if (cand == PingPongMode::kHybrid16kW1W3 && cfg.h16_asym_split) {
-            const auto asym = compute_h16_asymmetric_split(
-                cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.h16_ma_tokens,
-                kSlotBytesPerRound, cfg.world_size);
+        if ((cand == PingPongMode::kHybrid16kW1W3 || cand == PingPongMode::kAttnPingPongUnifiedMoe) &&
+            cfg.h16_asym_split) {
+            const auto asym = (cand == PingPongMode::kHybrid16kW1W3)
+                ? compute_h16_asymmetric_split(
+                      cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.h16_ma_tokens,
+                      kSlotBytesPerRound, cfg.world_size)
+                : compute_mode1_asymmetric_split(
+                      cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens,
+                      kSlotBytesPerRound, cfg.world_size);
             if (asym.valid) {
                 const int32_t asym_max_mb = std::max(asym.a_tokens, asym.b_tokens);
                 const auto b_asym = estimate_memory_budget(
@@ -738,8 +838,8 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
     //       SingleBatch (Mode 0) beats Mode 1 & Mode 4 (-17..-21 ms @ 4K, -10 ms @ 6K, -6..-11 ms @ 8K)
     //       because CQSP-64 deleted wo_a2a and Direct-MR W2 overlaps RS, so splitting Attention
     //       only pays 2x 142.3 MB/L dense weight reads + half-width M_sp GEMMs!
-    //     * M >= hybrid_16k_min_tokens (default 8193) with DS41_PREFILL_HYBRID_16K_W1W3=1:
-    //       Mode 4 (Unified W1W3 + Split W2) beats Mode 0 & Mode 1 across 10K..16K (-13..-45 ms)!
+    //     * M >= effective_hybrid_16k_min_tokens() (8704 single-chunk TP4; 8193 paired 32K / W<=3) with DS41_PREFILL_HYBRID_16K_W1W3=1:
+    //       Mode 4 (Unified W1W3 + Split W2) beats Mode 0 & Mode 1 across 9K..16K (-13..-45 ms)!
     //     * M >= 16384 (without hybrid_16k_w1w3): Mode 2 Full A/B Ping-Pong!
     //     * auto_min_pingpong_tokens <= M < 16384 (without hybrid_16k_w1w3): Mode 1!
     if (cfg.total_tokens < cfg.auto_min_pingpong_tokens) {
@@ -750,9 +850,9 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
         res.reason = "Auto (Pass 22A): M <= 8K -> Mode 0 SingleBatch (1x dense weights + CQSP-64 + Direct-MR W2)";
         return res;
     }
-    if (cfg.hybrid_16k_w1w3 && cfg.total_tokens >= cfg.hybrid_16k_min_tokens) {
+    if (cfg.hybrid_16k_w1w3 && cfg.total_tokens >= cfg.effective_hybrid_16k_min_tokens()) {
         if (pick_if_fits(PingPongMode::kHybrid16kW1W3)) {
-            res.reason = "Auto (DS41_PREFILL_HYBRID_16K_W1W3=1): M>8K -> Mode 4 Hybrid Unified W1W3 + Split W2";
+            res.reason = "Auto (DS41_PREFILL_HYBRID_16K_W1W3=1): M>=effective_hybrid_min -> Mode 4 Hybrid Unified W1W3 + Split W2";
             return res;
         }
         res.downgraded_for_ram = true;
@@ -830,7 +930,7 @@ inline bool can_select_hybrid_16k(const PingPongConfig& cfg, int32_t chunk_token
     } else if (cfg.requested_mode == PingPongMode::kAuto) {
         if (!cfg.hybrid_16k_w1w3 ||
             chunk_tokens < cfg.auto_min_pingpong_tokens ||
-            chunk_tokens < cfg.hybrid_16k_min_tokens) {
+            chunk_tokens < cfg.effective_hybrid_16k_min_tokens()) {
             return false;
         }
     } else {
@@ -1094,7 +1194,10 @@ inline DagPlan build_pingpong_dag(const PingPongConfig& cfg, PingPongMode forced
         plan.split = (forced_mode == PingPongMode::kHybrid16kW1W3 && cfg.h16_asym_split)
             ? compute_h16_asymmetric_split(M, cfg.sp_active, cfg.min_pingpong_tokens, cfg.h16_ma_tokens,
                                            kSlotBytesPerRound, cfg.world_size)
-            : compute_microbatch_split(M, cfg.sp_active, cfg.min_pingpong_tokens, cfg.world_size);
+            : (forced_mode == PingPongMode::kAttnPingPongUnifiedMoe && cfg.h16_asym_split)
+                ? compute_mode1_asymmetric_split(M, cfg.sp_active, cfg.min_pingpong_tokens,
+                                                 kSlotBytesPerRound, cfg.world_size)
+                : compute_microbatch_split(M, cfg.sp_active, cfg.min_pingpong_tokens, cfg.world_size);
         const int32_t mb_ov = plan.split.valid ? std::max(plan.split.a_tokens, plan.split.b_tokens) : 0;
         plan.budget = estimate_memory_budget(
             forced_mode, M, cfg.sp_active, cfg.worst_rank_free_mib, cfg.hard_ram_floor_mib, mb_ov, false, 0, cfg.world_size);

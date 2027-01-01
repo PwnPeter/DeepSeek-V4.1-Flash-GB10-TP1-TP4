@@ -2701,16 +2701,44 @@ __global__ void dspark_local_argmax_strided_pack_kernel(
 
     double best_s = -1e300;
     int32_t best_id = vocab_offset;
-    for (int v = tid; v < V_local; v += blockDim.x) {
-        const float lv = row[v];
-        const int32_t gid = vocab_offset + v;
-        if (greedy) {
+    if (greedy) {
+        auto update_greedy = [&](float lv, int32_t gid) {
             const double l = isfinite(lv) ? static_cast<double>(lv) : -1e300;
             if (l > best_s || (l == best_s && gid < best_id)) {
                 best_s = l;
                 best_id = gid;
             }
+        };
+        const uintptr_t row_addr = reinterpret_cast<uintptr_t>(row);
+        if ((row_addr & 3u) == 0u && V_local >= 4) {
+            const int head = ((row_addr & 15u) == 0u) ? 0 : static_cast<int>((16u - (row_addr & 15u)) >> 2);
+            const int head_end = (head < V_local) ? head : V_local;
+            for (int v = tid; v < head_end; v += static_cast<int>(blockDim.x)) {
+                update_greedy(row[v], vocab_offset + v);
+            }
+            const int vec_n = (V_local - head_end) >> 2;
+            const float* vec_base = row + head_end;
+            for (int vi = tid; vi < vec_n; vi += static_cast<int>(blockDim.x)) {
+                const int v0 = head_end + (vi << 2);
+                const float4 fv = ds41::prim::ld_global_cs_f4(vec_base + (vi << 2));
+                update_greedy(fv.x, vocab_offset + v0 + 0);
+                update_greedy(fv.y, vocab_offset + v0 + 1);
+                update_greedy(fv.z, vocab_offset + v0 + 2);
+                update_greedy(fv.w, vocab_offset + v0 + 3);
+            }
+            const int tail_start = head_end + (vec_n << 2);
+            for (int v = tail_start + tid; v < V_local; v += static_cast<int>(blockDim.x)) {
+                update_greedy(row[v], vocab_offset + v);
+            }
         } else {
+            for (int v = tid; v < V_local; v += static_cast<int>(blockDim.x)) {
+                update_greedy(row[v], vocab_offset + v);
+            }
+        }
+    } else {
+        for (int v = tid; v < V_local; v += static_cast<int>(blockDim.x)) {
+            const float lv = row[v];
+            const int32_t gid = vocab_offset + v;
             philox_gumbel_f64_update_pruned(
                 seed, pos, static_cast<uint32_t>(gid),
                 lv, inv_t, inv_t_f, gcouple, gcouple_f,
@@ -2718,20 +2746,41 @@ __global__ void dspark_local_argmax_strided_pack_kernel(
         }
     }
 
-    __shared__ double sm_s[256];
-    __shared__ int32_t sm_id[256];
-    sm_s[tid] = best_s;
-    sm_id[tid] = best_id;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int num_warps = static_cast<int>(blockDim.x + 31u) >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const double os = __shfl_xor_sync(0xFFFFFFFFu, best_s, off);
+        const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);
+        if (os > best_s || (os == best_s && oid < best_id)) {
+            best_s = os;
+            best_id = oid;
+        }
+    }
+    __shared__ double sm_s[32];
+    __shared__ int32_t sm_id[32];
+    if (lane == 0) {
+        sm_s[warp] = best_s;
+        sm_id[warp] = best_id;
+    }
     __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) {
-        if (tid < st) {
-            if (sm_s[tid + st] > sm_s[tid] ||
-                (sm_s[tid + st] == sm_s[tid] && sm_id[tid + st] < sm_id[tid])) {
-                sm_s[tid] = sm_s[tid + st];
-                sm_id[tid] = sm_id[tid + st];
+    if (warp == 0) {
+        double ws = (lane < num_warps) ? sm_s[lane] : -INFINITY;
+        int32_t wid = (lane < num_warps) ? sm_id[lane] : vocab_offset;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const double os = __shfl_xor_sync(0xFFFFFFFFu, ws, off);
+            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, wid, off);
+            if (os > ws || (os == ws && oid < wid)) {
+                ws = os;
+                wid = oid;
             }
         }
-        __syncthreads();
+        if (lane == 0) {
+            sm_s[0] = ws;
+            sm_id[0] = wid;
+        }
     }
     if (tid == 0) {
         DsparkStepOut o;
@@ -5664,9 +5713,43 @@ __global__ void dspark_p19c_base_entropy_kernel(
         ? (d_base_b_bf16 + static_cast<size_t>(row) * static_cast<size_t>(V_local))
         : nullptr;
 
-    // Pass 1: exact max + optional BF16 snapshot of raw B_v
+    // Pass 1: exact max + optional BF16 snapshot of raw B_v (128-bit streaming float4 loads)
     float local_max_f = -INFINITY;
-    for (int v = tid; v < V_local; v += 256) {
+    const uintptr_t row_addr = reinterpret_cast<uintptr_t>(row_ptr);
+    const bool vec_ok = ((row_addr & 3u) == 0u) && (V_local >= 4);
+    const int head = vec_ok ? (((row_addr & 15u) == 0u) ? 0 : static_cast<int>((16u - (row_addr & 15u)) >> 2)) : V_local;
+    const int head_end = (head < V_local) ? head : V_local;
+    const int vec_n = vec_ok ? ((V_local - head_end) >> 2) : 0;
+    const int tail_start = head_end + (vec_n << 2);
+    const bool snap_u2_ok = (snap_ptr != nullptr) && ((reinterpret_cast<uintptr_t>(snap_ptr + head_end) & 7u) == 0u);
+    for (int v = tid; v < head_end; v += 256) {
+        const float lf = row_ptr[v];
+        if (snap_ptr) snap_ptr[v] = __float2bfloat16(lf);
+        if (isfinite(lf) && lf > local_max_f) local_max_f = lf;
+    }
+    if (vec_n > 0) {
+        const float* vec_base = row_ptr + head_end;
+        uint2* snap_u2 = snap_u2_ok ? reinterpret_cast<uint2*>(snap_ptr + head_end) : nullptr;
+        for (int vi = tid; vi < vec_n; vi += 256) {
+            const float4 fv = ds41::prim::ld_global_cs_f4(vec_base + (vi << 2));
+            if (snap_u2) {
+                const uint32_t p0 = ds41::prim::bf16x2_to_u32(__halves2bfloat162(__float2bfloat16(fv.x), __float2bfloat16(fv.y)));
+                const uint32_t p1 = ds41::prim::bf16x2_to_u32(__halves2bfloat162(__float2bfloat16(fv.z), __float2bfloat16(fv.w)));
+                ds41::prim::st_global_u2(snap_u2 + vi, make_uint2(p0, p1));
+            } else if (snap_ptr) {
+                const int v0 = head_end + (vi << 2);
+                snap_ptr[v0 + 0] = __float2bfloat16(fv.x);
+                snap_ptr[v0 + 1] = __float2bfloat16(fv.y);
+                snap_ptr[v0 + 2] = __float2bfloat16(fv.z);
+                snap_ptr[v0 + 3] = __float2bfloat16(fv.w);
+            }
+            if (isfinite(fv.x) && fv.x > local_max_f) local_max_f = fv.x;
+            if (isfinite(fv.y) && fv.y > local_max_f) local_max_f = fv.y;
+            if (isfinite(fv.z) && fv.z > local_max_f) local_max_f = fv.z;
+            if (isfinite(fv.w) && fv.w > local_max_f) local_max_f = fv.w;
+        }
+    }
+    for (int v = tail_start + tid; v < V_local; v += 256) {
         const float lf = row_ptr[v];
         if (snap_ptr) snap_ptr[v] = __float2bfloat16(lf);
         if (isfinite(lf) && lf > local_max_f) local_max_f = lf;
@@ -5692,12 +5775,11 @@ __global__ void dspark_p19c_base_entropy_kernel(
     const bool has_max = isfinite(row_max_f);
     const double row_max_x = has_max ? (static_cast<double>(row_max_f) * inv_tq) : -1e300;
 
-    // Pass 2: exact FP64 sum_exp & sum_dx_exp
+    // Pass 2: exact FP64 sum_exp & sum_dx_exp (128-bit streaming float4 loads)
     double loc_se = 0.0;
     double loc_sdx = 0.0;
     if (has_max) {
-        for (int v = tid; v < V_local; v += 256) {
-            const float lf = row_ptr[v];
+        auto accum_one = [&](float lf) {
             if (isfinite(lf)) {
                 const double dx = static_cast<double>(lf) * inv_tq - row_max_x;
                 if (dx > -745.0) {
@@ -5706,7 +5788,19 @@ __global__ void dspark_p19c_base_entropy_kernel(
                     loc_sdx += dx * e;
                 }
             }
+        };
+        for (int v = tid; v < head_end; v += 256) accum_one(row_ptr[v]);
+        if (vec_n > 0) {
+            const float* vec_base = row_ptr + head_end;
+            for (int vi = tid; vi < vec_n; vi += 256) {
+                const float4 fv = ds41::prim::ld_global_cs_f4(vec_base + (vi << 2));
+                accum_one(fv.x);
+                accum_one(fv.y);
+                accum_one(fv.z);
+                accum_one(fv.w);
+            }
         }
+        for (int v = tail_start + tid; v < V_local; v += 256) accum_one(row_ptr[v]);
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {

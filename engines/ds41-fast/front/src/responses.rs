@@ -666,15 +666,21 @@ impl<'a> Conversation<'a> {
                     return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
                 };
                 let name = full_name(path, name, field(item, "namespace"))?;
+                let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let params = if kind == "custom_tool_call" {
                     let input = str_field(item, "input").ok_or_else(|| invalid(&format!("{path}.input"), "Expected a string"))?;
                     vec![ToolParam { name: "input".to_string(), is_string: true, value: input.to_string() }]
                 } else {
                     let params = function_params(str_field(item, "arguments"));
                     crate::limits::check_values().map_err(|e| invalid(&format!("{path}.arguments"), &e))?;
-                    params.ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?
+                    let mut params = params.ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?;
+                    if !id.is_empty() {
+                        if let Some(recalled) = crate::tool_recall::global().recall(&id, &name, &params) {
+                            params = recalled;
+                        }
+                    }
+                    params
                 };
-                let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let turn = self.turn();
                 let call = ToolCall { name, params };
                 let bytes = call.bytes() + 2 * size_of::<String>() + id.capacity();
@@ -982,16 +988,21 @@ struct Output {
     next_id: u32,
     custom_tools: HashSet<String>,
     namespaced_tools: HashSet<String>,
+    offered_tools: Vec<String>,
+    tool_alias_enabled: bool,
     /// Stop after the first complete call (`parallel_tool_calls: false`).
     single_call: bool,
     items: Vec<JsonVal>,
     open: Option<(String, Open)>,
+    last_completed_call_id: Option<String>,
     stopped: bool,
     malformed: bool,
 }
 
 impl Output {
     fn new(r: &Request) -> Result<Self, String> {
+        let offered_tools = crate::offered_tool_names(&r.chat);
+        let tool_alias_enabled = !offered_tools.is_empty() && crate::dsml_parser::tool_name_alias_from_env();
         Ok(Self {
             streaming: r.stream,
             frames: String::new(),
@@ -1000,12 +1011,19 @@ impl Output {
             next_id: 0,
             custom_tools: r.custom_tools.clone(),
             namespaced_tools: r.namespaced_tools.clone(),
+            offered_tools,
+            tool_alias_enabled,
             single_call: !r.parallel_tool_calls,
             items: Vec::new(),
             open: None,
+            last_completed_call_id: None,
             stopped: false,
             malformed: false,
         })
+    }
+
+    fn take_completed_call_id(&mut self) -> Option<String> {
+        self.last_completed_call_id.take()
     }
 
     /// Item and call IDs are unrelated to the response ID, which grants access to the history.
@@ -1107,6 +1125,7 @@ impl Output {
     }
 
     fn apply(&mut self, event: StreamEvent) {
+        self.last_completed_call_id = None;
         if self.stopped || self.malformed {
             return;
         }
@@ -1139,6 +1158,12 @@ impl Output {
             }
             StreamEvent::ToolStart { name, .. } => {
                 self.close_text("completed");
+                let name = if self.tool_alias_enabled {
+                    crate::dsml_parser::resolve_tool_name_alias_single(&name, &self.offered_tools)
+                        .unwrap_or(name)
+                } else {
+                    name
+                };
                 let custom = self.custom_tools.contains(&name);
                 let call_id = self.new_id("call");
                 let parts = name.split_once("::").filter(|_| self.namespaced_tools.contains(&name));
@@ -1205,6 +1230,7 @@ impl Output {
                 &id,
                 format_args!("\"name\":{},\"arguments\":{}", js(&call.name), js(&call.args)),
             );
+            self.last_completed_call_id = Some(call.call_id.clone());
             common("function_call", "arguments", call.args.clone())
         };
         self.finish_item(item);
@@ -1384,7 +1410,14 @@ fn generate(
                 usage.thinking_closed = !parser.in_thinking();
             }
             for event in events.drain(..) {
+                let completed_tc = match &event {
+                    StreamEvent::ToolEnd { index } => parser.take_completed_call(*index),
+                    _ => None,
+                };
                 out.apply(event);
+                if let (Some(call_id), Some(tc)) = (out.take_completed_call_id(), completed_tc) {
+                    crate::tool_recall::global().record(&call_id, &tc);
+                }
             }
             if out.stopped {
                 finish = done;
@@ -1400,7 +1433,14 @@ fn generate(
                 finish = Some(code);
                 parser.push(&MarkedText::default(), true, &crate::format_non_string_param_json, &mut events);
                 for event in events.drain(..) {
+                    let completed_tc = match &event {
+                        StreamEvent::ToolEnd { index } => parser.take_completed_call(*index),
+                        _ => None,
+                    };
                     out.apply(event);
+                    if let (Some(call_id), Some(tc)) = (out.take_completed_call_id(), completed_tc) {
+                        crate::tool_recall::global().record(&call_id, &tc);
+                    }
                 }
                 let malformed = out.malformed || parser.had_truncated_tool_call();
                 status = Some(if out.stopped {

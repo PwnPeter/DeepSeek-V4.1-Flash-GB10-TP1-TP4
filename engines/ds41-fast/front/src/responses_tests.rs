@@ -1219,3 +1219,51 @@ fn submit_error_retry_after_distinguishes_oom_floor_from_busy() {
     assert!(busy.contains("\r\nRetry-After: 5\r\n"), "{busy}");
     assert!(!busy.contains("try again in a minute"), "{busy}");
 }
+
+#[test]
+fn tool_recall_replays_original_dsml_order_on_responses_api_and_misses_on_mutation() {
+    let emitted = "plan</think>\n\n<｜DSML｜ calls>\n\
+        <｜DSML｜ invoke name=\"search\">\n\
+        <｜DSML｜ parameter name=\"z_query\" string=\"true\">rust</｜DSML｜ parameter>\n\
+        <｜DSML｜ parameter name=\"limit\" string=\"false\">10.0</｜DSML｜ parameter>\n\
+        <｜DSML｜ parameter name=\"a_scope\" string=\"true\">src</｜DSML｜ parameter>\n\
+        </｜DSML｜ invoke>\n\
+        </｜DSML｜ calls>";
+    let (b, st) = (Backend::new(&[(emitted, 1), ("done", 1), ("mutated", 1)]), new_store());
+    let tools = r#"[{"type":"function","name":"search","parameters":{"type":"object"}}]"#;
+    let first = post(&b, &st, &format!(r#"{{"input":"find","tools":{tools}}}"#));
+    let call_item = first.get("output").and_then(JsonVal::as_arr).unwrap().iter()
+        .find(|i| text(i, "type") == "function_call")
+        .expect("function_call output item");
+    let call_id = text(call_item, "call_id").to_string();
+
+    // Turn 2: client resends the function_call with alphabetized JSON keys and `10` instead of `10.0`.
+    let turn2 = format!(
+        r#"{{"tools":{tools},"input":[
+            {{"role":"user","content":"find"}},
+            {{"type":"function_call","call_id":"{call_id}","name":"search","arguments":"{{\"a_scope\":\"src\",\"limit\":10,\"z_query\":\"rust\"}}"}},
+            {{"type":"function_call_output","call_id":"{call_id}","output":"ok"}}
+        ]}}"#
+    );
+    let _ = post(&b, &st, &turn2);
+    let prompt2 = tokenizer().decode(&b.prompt(1));
+    let pos_z = prompt2.find(r#"name="z_query" string="true">rust"#).expect("z_query preserved");
+    let pos_limit = prompt2.find(r#"name="limit" string="false">10.0"#).expect("limit raw 10.0 preserved");
+    let pos_a = prompt2.find(r#"name="a_scope" string="true">src"#).expect("a_scope preserved");
+    assert!(pos_z < pos_limit && pos_limit < pos_a, "original DSML parameter order must be replayed:\n{prompt2}");
+
+    // Turn 3: client mutates an argument value -> MUST miss cleanly and send client's new value.
+    let turn3 = format!(
+        r#"{{"tools":{tools},"input":[
+            {{"role":"user","content":"find"}},
+            {{"type":"function_call","call_id":"{call_id}","name":"search","arguments":"{{\"a_scope\":\"tests\",\"limit\":10,\"z_query\":\"rust\"}}"}},
+            {{"type":"function_call_output","call_id":"{call_id}","output":"ok"}}
+        ]}}"#
+    );
+    let _ = post(&b, &st, &turn3);
+    let prompt3 = tokenizer().decode(&b.prompt(2));
+    assert!(prompt3.contains(r#"name="a_scope" string="true">tests"#), "mutated arg must never replay stale value:\n{prompt3}");
+    let p3_a = prompt3.find(r#"name="a_scope""#).unwrap();
+    let p3_z = prompt3.find(r#"name="z_query""#).unwrap();
+    assert!(p3_a < p3_z, "cache miss must keep client's argument order:\n{prompt3}");
+}

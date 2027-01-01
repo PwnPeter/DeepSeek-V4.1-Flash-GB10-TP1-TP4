@@ -51,6 +51,133 @@ void check_stage_c1_forks() {
     mb.alt_tokens[0] = kVocabSize;
     stage_c1_forks(mb, 0, 1, rows, out, true);
     assert(rows.size() == 8 && out.size() == 4);
+
+    // Exhaustive truth table for should_coalesce_c1_forks (C=1 L1 fork coalescing).
+    static_assert(should_coalesce_c1_forks(true, 1, true, 0));
+    static_assert(!should_coalesce_c1_forks(false, 1, true, 0));
+    static_assert(!should_coalesce_c1_forks(true, 2, true, 0));
+    static_assert(!should_coalesce_c1_forks(true, 0, true, 0));
+    static_assert(!should_coalesce_c1_forks(true, 1, false, 0));
+    static_assert(!should_coalesce_c1_forks(true, 1, true, 1));
+
+    // Verify direct DsparkStreamMailbox publication coalesces d=0..1 forks
+    // directly into the primary L1 batch and leaves deferred empty.
+    {
+        DsparkStreamMailbox direct_mb{};
+        direct_mb.arm_host(99u, 1, 5);
+        for (int j = 0; j < 5; ++j) {
+            direct_mb.tokens[j] = 111 + j;
+            direct_mb.alt_tokens[j] = 211 + j;
+            direct_mb.alt2_tokens[j] = 311 + j;
+            __atomic_store_n(&direct_mb.published_steps, static_cast<uint32_t>(j + 1), __ATOMIC_RELEASE);
+            std::vector<int64_t> prim(4);
+            std::vector<int64_t> def;
+            build_incremental_toks4(hist, root, direct_mb.tokens, 1, 0, j, prim.data());
+            const bool coal = should_coalesce_c1_forks(true, 1, true, 0);
+            stage_c1_forks(direct_mb, j, j + 1, prim, def, coal);
+            assert(def.empty());
+            assert(prim.size() == (j <= 1 ? 12u : 4u));
+            if (j <= 1) {
+                assert(prim[4] == 211 + j && prim[8] == 311 + j);
+                assert(prim[5] == prim[1] && prim[6] == prim[2] && prim[7] == prim[3]);
+                assert(prim[9] == prim[1] && prim[10] == prim[2] && prim[11] == prim[3]);
+            }
+        }
+    }
+    // Verify Grace-CPU 2-step Engram NVMe lookahead (`build_c1_two_step_lookahead_toks4`):
+    //   1. Exact reverse 4-gram history continuation (picks most recent match, caps at 8, respects base).
+    //   2. Pruned DSpark primary continuation + unforked runner-ups (skips forked rows already in batch).
+    //   3. Strict single-slot C=1 gating (rejects C>=2, base==0 cold prefill, M>16, stale mailbox, vision boundary).
+    {
+        std::vector<int32_t> full_hist = {
+            // Earlier occurrence of [10, 11, 12, 13] -> [900, 901]
+            10, 11, 12, 13, 900, 901,
+            // Later (most recent) occurrence of [10, 11, 12, 13] -> [501..510]
+            10, 11, 12, 13, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510,
+            // Committed prefix before base=22: [10, 11]
+            10, 11
+        };
+        const int32_t base = static_cast<int32_t>(full_hist.size()); // 22
+        // Batch: primary slot 0 has P=2 rows [12, 13] at pos 22, 23; fork slot 1 has alt_0=700 at pos 23.
+        const int32_t slots[3] = {0, 0, 1};
+        const int32_t toks[3]  = {12, 13, 700};
+        const int32_t pos[3]   = {base, base + 1, base + 1};
+        const int64_t btoks4[12] = {
+            12, 11, 10, 510, // row 0 (pos 22)
+            13, 12, 11, 10,  // row 1 (pos 23) -> tail 4-gram [13, 12, 11, 10]
+            700, 12, 11, 10  // row 2 (fork at pos 23, alt_0=700)
+        };
+        DsparkStreamMailbox mb2{};
+        mb2.arm_host(77u, 1, 5);
+        mb2.tokens[0] = 13;  // matches toks[1]
+        mb2.tokens[1] = 801; // pruned primary d=1 (= P-1)
+        mb2.tokens[2] = 802; // pruned primary d=2 (= P)
+        mb2.tokens[3] = 803;
+        mb2.tokens[4] = 804;
+        mb2.alt_tokens[0] = 700; // already forked in btoks4[2] -> MUST be deduplicated!
+        mb2.alt_tokens[1] = 701; // unforked runner-up at d=1
+        mb2.alt2_tokens[0] = 710;
+        mb2.alt2_tokens[1] = 711;
+        __atomic_store_n(&mb2.published_steps, 5u, __ATOMIC_RELEASE);
+
+        int64_t out4[kTwoStepLookaheadMaxCands * 4]{};
+        const int n = build_c1_two_step_lookahead_toks4(
+            slots, toks, pos, 3, btoks4, full_hist.data(), full_hist.size(), &mb2, false, out4);
+        assert(n == kTwoStepLookaheadMaxCands); // 8 history continuations + 2 pruned primary + 2 unforked alts = 12
+        // First 8 entries MUST be the most recent history continuations [501..508] (not 900..901!)
+        assert(out4[0] == 501 && out4[1] == 13 && out4[2] == 12 && out4[3] == 11);
+        assert(out4[4] == 502 && out4[5] == 501 && out4[6] == 13 && out4[7] == 12);
+        assert(out4[28] == 508 && out4[29] == 507 && out4[30] == 506 && out4[31] == 505);
+        // Next 2 entries MUST be pruned primary [801, 13, 12, 11] and [802, 801, 13, 12]
+        assert(out4[32] == 801 && out4[33] == 13 && out4[34] == 12 && out4[35] == 11);
+        assert(out4[36] == 802 && out4[37] == 801 && out4[38] == 13 && out4[39] == 12);
+        // Next 2 entries MUST skip forked alt_0=700 and take alt_1=701 then alt2_0=710
+        assert(out4[40] == 701 && out4[41] == 13 && out4[42] == 12 && out4[43] == 11);
+        assert(out4[44] == 710 && out4[45] == 12 && out4[46] == 11 && out4[47] == 10);
+
+        // Stale mailbox (mismatched prefix) MUST be ignored while keeping history continuations.
+        DsparkStreamMailbox stale_mb = mb2;
+        stale_mb.tokens[0] = 9999; // does not match toks[1] == 13
+        const int n_stale = build_c1_two_step_lookahead_toks4(
+            slots, toks, pos, 3, btoks4, full_hist.data(), full_hist.size(), &stale_mb, false, out4);
+        assert(n_stale == kTwoStepHistContMax);
+
+        // Multi-slot C>=2 batch MUST return 0!
+        const int32_t c2_slots[2] = {0, 1};
+        const int32_t c2_toks[2]  = {12, 42};
+        const int32_t c2_pos[2]   = {base, base + 50};
+        assert(build_c1_two_step_lookahead_toks4(
+            c2_slots, c2_toks, c2_pos, 2, btoks4, full_hist.data(), full_hist.size(), &mb2, false, out4) == 0);
+
+        // Cold prefill starting at pos 0 MUST return 0!
+        const int32_t pf_slots[2] = {0, 0};
+        const int32_t pf_pos[2]   = {0, 1};
+        assert(build_c1_two_step_lookahead_toks4(
+            pf_slots, toks, pf_pos, 2, btoks4, full_hist.data(), full_hist.size(), &mb2, false, out4) == 0);
+
+        // Vision boundary masking: image token at ctx[0] masks preceding context to PAD,
+        // and image token in history continuation stops continuation cleanly.
+        const int64_t vis_btoks4[4] = {
+            static_cast<int64_t>(kImageTokenId), kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId
+        };
+        const int32_t vis_slots[1] = {0};
+        const int32_t vis_toks[1]  = {kImageTokenId};
+        const int32_t vis_pos[1]   = {base};
+        DsparkStreamMailbox vis_mb{};
+        vis_mb.arm_host(78u, 1, 2);
+        vis_mb.tokens[0] = 600;
+        vis_mb.tokens[1] = 601;
+        vis_mb.alt_tokens[0] = kImageTokenId; // filtered when mask_vision_boundary=true
+        vis_mb.alt2_tokens[0] = 602;
+        __atomic_store_n(&vis_mb.published_steps, 2u, __ATOMIC_RELEASE);
+        const int n_vis = build_c1_two_step_lookahead_toks4(
+            vis_slots, vis_toks, vis_pos, 1, vis_btoks4, full_hist.data(), full_hist.size(), &vis_mb, true, out4);
+        assert(n_vis == 3);
+        assert(out4[0] == 600 && out4[1] == kEngramPadTokenId && out4[2] == kEngramPadTokenId && out4[3] == kEngramPadTokenId);
+        assert(out4[4] == 601 && out4[5] == 600 && out4[6] == kEngramPadTokenId && out4[7] == kEngramPadTokenId);
+        assert(out4[8] == 602 && out4[9] == kEngramPadTokenId && out4[10] == kEngramPadTokenId && out4[11] == kEngramPadTokenId);
+    }
+    std::puts("PASS: C1 L1 fork coalescing, 2-step lookahead, 16 publication schedules, solo == C8 raw and BF16 (0 ULP)");
 }
 
 uint64_t check_hash(const std::string& path, const char* vectors) {

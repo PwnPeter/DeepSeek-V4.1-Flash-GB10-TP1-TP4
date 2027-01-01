@@ -473,6 +473,8 @@ struct ds41_engine_t {
         bool async_ckpt_faulted() const { return false; }
         int faulted_slot = -1; // rank 0's own share of the slot
         bool slot_state_faulted(int slot) const { return slot == faulted_slot; }
+        bool kept_end = false; // TP4 kept_end: rows of this prompt wait for its checkpoint 0
+        bool kept_end_waits(int, int32_t) const { return kept_end; }
     } tp4_runtime;
     struct Checkpoint {
         int32_t seq_len = 0;
@@ -574,7 +576,7 @@ static pr::InflightChoice plan_held_request_locked(ds41_engine_t* e, const Activ
     c.plan.replay_start = 8192 - 2560;
     return c;
 }
-static bool resume_child_from_parked_lockstep_locked(ds41_engine_t* e, int32_t child, int32_t donor, const pr::Plan& p, bool* committed) {
+static bool resume_child_from_parked_lockstep_locked(ds41_engine_t* e, int32_t child, int32_t donor, const pr::Plan& p, bool* committed, bool = true) {
     e->tp4_runtime.pool.share(child, donor, p.keep_len);
     return *committed = true;
 }
@@ -705,6 +707,20 @@ static void test_fault_beside_a_running_sibling() {
         REQUIRE(finish_request_tp4_locked(&e, 4) == DS41_OK && e.parked_mgr.parked_count() == 0u);
         if (!same_step) REQUIRE(e.reqs.at(6).resume_no_park && finish_request_tp4_locked(&e, 6) == DS41_OK);
         REQUIRE(e.parked_mgr.parked_count() == 0u && e.tp4_runtime.pool.free_list.size() == 512u);
+    }
+}
+
+// An answer of one token ends before the copy of checkpoint 0. The copy is made only if somebody needs it.
+static void test_one_token_answer_and_a_kept_prompt_end() {
+    for (const bool kept : {false, true}) {
+        ds41_engine_t e;
+        e.tp4_runtime.kept_end = kept;
+        e.run(1, 0, seq(8192, 0), 0);
+        e.slot_checkpoints[0][0].seq_len = e.reqs.at(1).prompt_ckpt_len = 0;
+        e.reqs.at(1).pending_prompt_ckpt = true;
+        REQUIRE(finish_request_tp4_locked(&e, 1) == DS41_OK && e.parked_mgr.is_parked(0));
+        REQUIRE(e.slot_checkpoints[0][0].seq_len == (kept ? 8192 : 0) &&
+                e.slot_checkpoints[0][1].seq_len == (kept ? 0 : 8192));
     }
 }
 
@@ -1333,6 +1349,7 @@ int main() {
     test_consuming_adopt_refused_below_share_horizon();
     test_slots_that_share_a_page();
     test_fault_beside_a_running_sibling();
+    test_one_token_answer_and_a_kept_prompt_end();
     test_fault_before_a_held_request_attaches();
     test_fault_ends_at_once_without_end_early();
     test_resend_finds_the_pass_of_a_cancelled_prompt();

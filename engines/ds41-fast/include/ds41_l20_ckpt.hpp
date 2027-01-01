@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_l20_ckpt.hpp: dense Layer-20 checkpoints (DS41_L20_CKPT, default 0).
+// include/ds41_l20_ckpt.hpp: dense Layer-20 checkpoints (DS41_L20_CKPT, default on for W in {2, 4}).
 //
 // DS41_PREFIX_MICRO_CONT continues a cached prompt from its prompt-end checkpoint. A prompt that
 // diverges before that end has no usable checkpoint and replays at least 5.1K rows: a thinking chat
@@ -26,6 +26,7 @@
 #include "ds41_config.h"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -63,8 +64,15 @@ static_assert(kEncLayers == 20, "the frontier is the entry of layer 20");
 static_assert(kGranule == ds41::kSwaWindow, "a boundary window is one granule");
 static_assert(kGranule % 2 == 0, "2:1 pairs stay whole, so the carries of a boundary are empty");
 
-// DS41_L20_CKPT: only "1" turns it on.
-inline bool enabled_from_env() noexcept {
+// DS41_L20_CKPT: default ON across all supported topologies (W in {1, 2, 3, 4}); explicit "0" / "1" overrides.
+inline bool enabled_from_env(int world = ds41::kWorldSize) noexcept {
+    const char* e = std::getenv("DS41_L20_CKPT");
+    if (!e || !*e) return ds41::tp::tp_feature_policy(world).default_l20_ckpt;
+    return std::strcmp(e, "1") == 0;
+}
+// True iff the user explicitly requested DS41_L20_CKPT=1 in the environment.
+// On NVMe-offload default-on boots (W <= 2), tight RAM degrades gracefully instead of failing boot.
+inline bool explicit_enabled_in_env() noexcept {
     const char* e = std::getenv("DS41_L20_CKPT");
     return e && std::strcmp(e, "1") == 0;
 }
@@ -83,16 +91,17 @@ inline int32_t step_from_env() noexcept {
     return static_cast<int32_t>(std::min<long>(8192, std::max<long>(kGranule, v))) / kGranule * kGranule;
 }
 // DS41_L20_CKPT_MIB: memory per rank for all of them, 128..8192 MiB, reserved at startup.
-inline uint64_t budget_from_env() noexcept {
+// Defaults to 256 MiB on NVMe-offload clusters (W <= 2) to preserve KV/expert headroom and 512 MiB on W >= 3.
+inline uint64_t budget_from_env(int world = ds41::kWorldSize) noexcept {
     const char* e = std::getenv("DS41_L20_CKPT_MIB");
-    long v = 512;
+    long v = ds41::tp::uses_nvme_offload(world) ? 256 : 512;
     if (e && *e) v = std::strtol(e, nullptr, 10);
     return static_cast<uint64_t>(std::min<long>(8192, std::max<long>(128, v))) << 20;
 }
 
 // Startup agreement: ranks with another setting or format refuse to start. 0 when off.
-// Version 3: geometric tail-dense default boundary schedule (step == 0).
-inline constexpr uint64_t kFormatVersion = 3; // layout, capture rule and resume protocol
+// Version 4: compact owner-run frontier and window gather protocol in run_l20_resume().
+inline constexpr uint64_t kFormatVersion = 4; // layout, capture rule and resume protocol
 inline constexpr uint64_t startup_tag(bool enabled, int32_t step, uint64_t budget) noexcept {
     return !enabled ? 0ULL
                     : (0x4C3230ULL << 40) | (kFormatVersion << 32) |
@@ -273,10 +282,17 @@ inline constexpr int64_t cost_rows(int32_t boundary, int32_t prompt_len) noexcep
     return ds41::prefix_resume::prefill_cost_rows(reach) - static_cast<int64_t>(kEncLayers) * (reach - n);
 }
 
+// Minimum alternative prefill length where paying a separate 20-layer solo frontier replay
+// (Step 3) plus a 40-layer continuation (Step 4) beats a single 40-layer cold pass (which
+// also packs across concurrent short arrivals).
+inline constexpr int32_t kMinFrontierBeatsRows = 512;
+
 // Use the plan instead of what the parked slots offer otherwise? `other_rows`: rows that path prefills
 // (prompt_len for a cold prefill). An exact hit or a longer checkpoint always costs less.
 inline bool beats(const Plan& p, int32_t other_rows) noexcept {
-    return p.found && cost_rows(p.boundary, p.prompt_len) < ds41::prefix_resume::prefill_cost_rows(other_rows);
+    if (!p.found) return false;
+    if (p.frontier_rows() > 0 && other_rows <= kMinFrontierBeatsRows) return false;
+    return cost_rows(p.boundary, p.prompt_len) < ds41::prefix_resume::prefill_cost_rows(other_rows);
 }
 // For the engine it is one more kind of resume: a new slot shares [0, c) with the donor and prefills from c.
 inline ds41::prefix_resume::Plan as_resume_plan(const Plan& p, int32_t lcp) noexcept {
@@ -601,6 +617,191 @@ struct Resume {
 inline void rollback(Store& store, Resume& resume) noexcept {
     resume = Resume{};
     store.clear();
+}
+
+// ----------------------------------------------------------------------------
+// Deterministic compact owner-run gather plan for run_l20_resume().
+//
+// Instead of issuing separate 4x widest-rank AllGathers per (piece, half, array)
+// and a 4x padded window AllGather (which wastes up to 183.6 MiB of padding at
+// 32K/128K on TP4), every rank constructs the identical GatherPlan from the
+// agreed Resume lookup:
+//   - Exactly one rank owns `window(boundary)` (kWindowBytes = 2.5 MiB).
+//   - Each rank r in [0, world) lists only its actual non-empty held runs across
+//     all (part, half) in canonical order with exact source storage row and
+//     destination row in [0, M).
+//   - With owner broadcast (`broadcast_bytes`), only ranks owning rows or the
+//     window transfer bytes (zero padding, zero broadcasts for empty ranks).
+//   - Without `broadcast_bytes`, callers fall back to compact-packed AllGather
+//     (still coalescing all pieces/halves and H4+pre_mix per rank).
+// ----------------------------------------------------------------------------
+struct GatherRun {
+    uint32_t part_idx = 0;        // index into Resume::rows
+    int32_t  half = 0;            // 0 or 1
+    int32_t  src_storage_row = 0; // storage row on owner rank in part.piece
+    int32_t  dst_row = 0;         // destination row in [0, M)
+    int32_t  rows = 0;            // > 0
+};
+
+struct OwnerGatherPlan {
+    int32_t  rank = 0;
+    bool     has_window = false;
+    int32_t  total_rows = 0;
+    std::vector<GatherRun> runs;
+
+    size_t window_bytes() const noexcept { return has_window ? kWindowBytes : 0u; }
+    size_t h4_bytes() const noexcept { return static_cast<size_t>(total_rows) * kH4RowBytes; }
+    size_t pre_mix_bytes() const noexcept { return static_cast<size_t>(total_rows) * kPreMixRowBytes; }
+    size_t frontier_bytes() const noexcept { return static_cast<size_t>(total_rows) * kFrontierRowBytes; }
+    size_t total_bytes() const noexcept { return window_bytes() + frontier_bytes(); }
+};
+
+struct GatherBatch {
+    int32_t total_rows = 0;
+    std::vector<GatherRun> runs; // contiguous slice of an owner's runs, sum(rows) == total_rows <= max_rows
+    size_t h4_bytes() const noexcept { return static_cast<size_t>(total_rows) * kH4RowBytes; }
+    size_t pre_mix_bytes() const noexcept { return static_cast<size_t>(total_rows) * kPreMixRowBytes; }
+    size_t total_bytes() const noexcept { return static_cast<size_t>(total_rows) * kFrontierRowBytes; }
+};
+
+struct GatherPlan {
+    int32_t world = 0;
+    int32_t frontier_rows = 0;
+    int32_t window_owner = -1;
+    int32_t window_index = -1;
+    std::vector<OwnerGatherPlan> owners;
+
+    bool valid() const {
+        if (world <= 0 || world > ds41::kWorldSize || static_cast<int32_t>(owners.size()) != world) return false;
+        if (frontier_rows < 0 || window_owner < 0 || window_owner >= world || window_index < 0) return false;
+        int32_t win_owners = 0;
+        int64_t total = 0;
+        std::vector<std::pair<int32_t, int32_t>> spans;
+        for (int32_t r = 0; r < world; ++r) {
+            const OwnerGatherPlan& o = owners[static_cast<size_t>(r)];
+            if (o.rank != r) return false;
+            if (o.has_window) {
+                if (r != window_owner) return false;
+                ++win_owners;
+            }
+            int32_t sum_r = 0;
+            for (const GatherRun& run : o.runs) {
+                if (run.rows <= 0 || run.src_storage_row < 0 || run.dst_row < 0 ||
+                    run.dst_row + run.rows > frontier_rows) {
+                    return false;
+                }
+                sum_r += run.rows;
+                spans.emplace_back(run.dst_row, run.dst_row + run.rows);
+            }
+            if (sum_r != o.total_rows) return false;
+            total += sum_r;
+        }
+        if (win_owners != 1 || total != frontier_rows) return false;
+        std::sort(spans.begin(), spans.end());
+        int32_t cursor = 0;
+        for (const auto& [lo, hi] : spans) {
+            if (lo != cursor || hi <= lo) return false;
+            cursor = hi;
+        }
+        return cursor == frontier_rows;
+    }
+
+    size_t compact_frontier_bytes() const noexcept {
+        size_t sum = 0u;
+        for (const OwnerGatherPlan& o : owners) sum += o.frontier_bytes();
+        return sum;
+    }
+    size_t compact_bytes() const noexcept {
+        size_t sum = 0u;
+        for (const OwnerGatherPlan& o : owners) sum += o.total_bytes();
+        return sum;
+    }
+    size_t padded_legacy_bytes(const std::vector<Store::Part>& rows) const noexcept {
+        if (world <= 0) return 0u;
+        size_t sum = static_cast<size_t>(world) * kWindowBytes;
+        for (const Store::Part& part : rows) {
+            if (!part.piece) continue;
+            for (int32_t half = 0; half < 2; ++half) {
+                int32_t widest = 0;
+                for (int32_t r = 0; r < world; ++r) {
+                    widest = std::max(widest, part.piece->held(half, r, part.lo, part.hi).rows());
+                }
+                sum += static_cast<size_t>(world) * static_cast<size_t>(widest) * kFrontierRowBytes;
+            }
+        }
+        return sum;
+    }
+};
+
+inline GatherPlan build_gather_plan(
+    const PieceRef& window,
+    const std::vector<Store::Part>& rows,
+    int32_t boundary,
+    int32_t from,
+    int32_t world
+) {
+    GatherPlan plan{};
+    plan.world = world;
+    plan.frontier_rows = boundary - from;
+    if (!window || world <= 0 || world > ds41::kWorldSize || plan.frontier_rows < 0) return plan;
+
+    const int32_t wi = window->index_of(boundary);
+    if (wi < 0 || static_cast<size_t>(wi) >= window->owners.size()) return plan;
+    const int32_t w_owner = window->owners[static_cast<size_t>(wi)];
+    if (w_owner < 0 || w_owner >= world) return plan;
+
+    plan.window_index = wi;
+    plan.window_owner = w_owner;
+    plan.owners.resize(static_cast<size_t>(world));
+    for (int32_t r = 0; r < world; ++r) {
+        plan.owners[static_cast<size_t>(r)].rank = r;
+        plan.owners[static_cast<size_t>(r)].has_window = (r == w_owner);
+    }
+
+    for (uint32_t pi = 0; pi < static_cast<uint32_t>(rows.size()); ++pi) {
+        const Store::Part& part = rows[pi];
+        if (!part.piece) return GatherPlan{};
+        for (int32_t half = 0; half < 2; ++half) {
+            for (int32_t r = 0; r < world; ++r) {
+                const RowRange q = part.piece->held(half, r, part.lo, part.hi);
+                if (q.rows() <= 0) continue;
+                const int32_t st = part.piece->storage_row(half, r, q.lo);
+                if (st < 0 || st + q.rows() > part.piece->max_rows) return GatherPlan{};
+                auto& o = plan.owners[static_cast<size_t>(r)];
+                o.runs.push_back(GatherRun{pi, half, st, q.lo - from, q.rows()});
+                o.total_rows += q.rows();
+            }
+        }
+    }
+    return plan;
+}
+
+// Split an owner's runs into deterministic batches of at most `max_rows` rows each,
+// preserving exact run order and never splitting unnecessarily.
+inline std::vector<GatherBatch> slice_owner_runs(
+    const std::vector<GatherRun>& runs,
+    int32_t max_rows
+) {
+    std::vector<GatherBatch> batches;
+    if (runs.empty() || max_rows <= 0) return batches;
+    GatherBatch cur{};
+    for (const GatherRun& run : runs) {
+        int32_t off = 0;
+        while (off < run.rows) {
+            if (cur.total_rows == max_rows) {
+                batches.push_back(std::move(cur));
+                cur = GatherBatch{};
+            }
+            const int32_t take = std::min(run.rows - off, max_rows - cur.total_rows);
+            cur.runs.push_back(GatherRun{
+                run.part_idx, run.half, run.src_storage_row + off, run.dst_row + off, take
+            });
+            cur.total_rows += take;
+            off += take;
+        }
+    }
+    if (cur.total_rows > 0) batches.push_back(std::move(cur));
+    return batches;
 }
 
 } // namespace ds41::l20_ckpt

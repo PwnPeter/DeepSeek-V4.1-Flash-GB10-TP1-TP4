@@ -1366,7 +1366,7 @@ def _wait_stable_idle_metrics(
     consecutive_required: int = 2,
     poll_interval_s: float = 0.1,
 ) -> Tuple[bool, int, int, float]:
-    """Poll /metrics until active_slots==0 and queue_depth==0 (when exposed) hold stably."""
+    """Wait for stable idle, including optional waitlist and scoring activity."""
     t0 = time.perf_counter()
     deadline = t0 + max(0.2, timeout_s)
     stable_hits = 0
@@ -1381,7 +1381,10 @@ def _wait_stable_idle_metrics(
             last_slots = int(round(m["ds41_active_slots"]))
             has_q = "ds41_queue_depth" in m
             last_queue = int(round(m["ds41_queue_depth"])) if has_q else 0
-            if last_slots == 0 and (not has_q or last_queue == 0):
+            other_busy = any(m.get(name, 0) for name in (
+                "ds41_waitlist_requests", "ds41_scoring_active", "ds41_scoring_queued",
+            ))
+            if last_slots == 0 and last_queue == 0 and not other_busy:
                 stable_hits += 1
                 if stable_hits >= consecutive_required:
                     return True, last_slots, last_queue, time.perf_counter() - t0

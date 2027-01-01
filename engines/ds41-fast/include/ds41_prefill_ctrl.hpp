@@ -9,7 +9,8 @@
 //    slot, first position and parameters are sent once and only the token ids per row. The worker expands them
 //    before anything else looks at the command. This also helps a command that must use TCP.
 //
-// 2. Bursts. A command that is longer than one control slot goes out as consecutive frames on the RDMA
+// 2. Bursts. Any burst-enabled control command longer than one control slot (prompt chunks, wide forwards,
+//    large draft/verify/batch-sample commands, grammar masks) goes out as consecutive frames on the RDMA
 //    control channel. Only that channel is safe here: Engram threads run collectives on the host data QPs
 //    while rank 0 broadcasts, and the direct QPs belong to the ring proxy thread.
 //    There is no acknowledgment inside a burst. sparknet's control channel has no way back, and one over TCP

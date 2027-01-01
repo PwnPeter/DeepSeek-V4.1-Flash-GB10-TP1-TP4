@@ -57,9 +57,11 @@ inline bool env_ced_w2_p24b() noexcept {
     return s_on;
 }
 
+inline constexpr int kP24bDefaultMaxM = 1344; // GB10 crossover: P24B wins <=1344, P24A M128 wins >=1408 (-11..-17 ms/20L at 2K..2414)
+
 inline int env_ced_w2_p24b_max_m() noexcept {
     const char* v = std::getenv("DS41_CED_W2_P24B_MAX_M");
-    if (!v || !*v) return 2560;
+    if (!v || !*v) return kP24bDefaultMaxM;
     const int parsed = std::atoi(v);
     return (parsed < 0) ? 0 : parsed;
 }
@@ -137,7 +139,7 @@ inline constexpr bool should_use_ced_w2_direct_mr_p24b(
     int max_m_cap,
     bool enabled = true,
     int min_m = kLegacyMinM,
-    int max_m = 2560
+    int max_m = kP24bDefaultMaxM
 ) noexcept {
     if (!enabled) return false;
     if (M < min_m || M > max_m || M > max_m_cap) return false;

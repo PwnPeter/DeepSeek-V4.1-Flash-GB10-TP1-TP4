@@ -5353,6 +5353,142 @@ static void test_overflow_safe_transfer_bounds_and_sched_fifo_guard() {
     std::printf("[PASS] test_overflow_safe_transfer_bounds_and_sched_fifo_guard (bounds + 0-post fail-closed + RT budget guard)\n");
 }
 
+static void test_link_guard_op_timeout_and_send_credit_backoff() {
+    // 1. Operational timeout policy bound to DS41_LINK_GUARD.
+    CHECK(ring_op_timeout_ms(true) == 30000u, "link_guard=true must select 30000 ms");
+    CHECK(ring_op_timeout_ms(false) == 5000u, "link_guard=false must select 5000 ms");
+    CHECK(kGpuDirectRingDefaultSendCreditSpins == 30000000u, "default send-credit spins must be 30M");
+
+    // 2. GPU send-credit backoff curve & >=30 s cumulative sleep budget at 30M spins.
+    CHECK(send_credit_backoff_ns(0u) == 16u, "spins=0 -> 16 ns");
+    CHECK(send_credit_backoff_ns(4095u) == 16u, "spins=4095 -> 16 ns");
+    CHECK(send_credit_backoff_ns(4096u) == 256u, "spins=4096 -> 256 ns");
+    CHECK(send_credit_backoff_ns(16383u) == 256u, "spins=16383 -> 256 ns");
+    CHECK(send_credit_backoff_ns(16384u) == 1024u, "spins=16384 -> 1024 ns");
+    CHECK(send_credit_backoff_ns(kGpuDirectRingDefaultSendCreditSpins - 1u) == 1024u, "30M-1 -> 1024 ns");
+    const uint64_t sleep_fast = 4095ull * static_cast<uint64_t>(send_credit_backoff_ns(1u));
+    const uint64_t sleep_mid  = (16384ull - 4096ull) * static_cast<uint64_t>(send_credit_backoff_ns(4096u));
+    const uint64_t sleep_slow =
+        (static_cast<uint64_t>(kGpuDirectRingDefaultSendCreditSpins - 1u) - 16383ull) *
+        static_cast<uint64_t>(send_credit_backoff_ns(16384u));
+    const uint64_t total_sleep_ns = sleep_fast + sleep_mid + sleep_slow;
+    CHECK(total_sleep_ns >= 30000000000ull,
+          "30M send-credit spins must sleep >= 30 s (got %.3f s)",
+          static_cast<double>(total_sleep_ns) * 1e-9);
+
+    // 3. 2-rank Direct-MR delayed phase_ready_flag test (PREFILL_RS_F32):
+    //    Rank 1 delays its submission by ~350 ms so Rank 0 waits on phase_ready_flag[0].seq in post_peers():
+    //    - op_timeout_ms=100  -> Rank 0 fails closed with kRingStatusTimeout (5)
+    //    - op_timeout_ms=1500 -> Rank 0 waits cleanly across the 350 ms stall and completes kRingStatusOk (0)
+    auto run_delayed_peer_case = [](uint32_t r0_timeout_ms, bool dynamic_update, bool expect_ok) {
+        constexpr size_t kCap = 2u * 1024u * 1024u;
+        constexpr size_t kElems = 4096u; // 16 KiB FP32 PREFILL_RS_F32 (uses phase_ready_flag rendezvous)
+        InProcessDirectMrFabric mr_fabric;
+        std::array<GpuDirectRingAllocator, 2> allocs;
+        std::array<std::unique_ptr<MockDirectMrLink>, 2> links;
+        std::array<RdmaDirect4MeshT<MockDirectMrLink>, 2> meshes;
+        std::array<GpuDirectRingProxy, 2> proxies;
+
+        for (int r = 0; r < 2; ++r) {
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank = r;
+            scfg.world_size = 2;
+            scfg.slot_tx_bytes = kCap;
+            scfg.slot_rx_bytes = kCap;
+            scfg.slot_aux_bytes = 256u * 1024u;
+            scfg.prefer_cu_mem_host_numa = false;
+            scfg.allow_cuda_mapped_fallback = false;
+            scfg.allow_posix_fallback = true;
+            CHECK(allocs[r].allocate_ring_slab(scfg), "2-rank slab alloc failed rank=%d", r);
+            mr_fabric.attach_rank(r, static_cast<uint8_t*>(allocs[r].slab_host_ptr()), allocs[r].slab_bytes());
+        }
+        for (int r = 0; r < 2; ++r) {
+            links[r] = std::make_unique<MockDirectMrLink>(mr_fabric, r, 1 - r, kCap);
+            MockDirectMrLink* lp = links[r].get();
+            CHECK(meshes[r].init(r, 2, &lp), "2-rank Direct-MR mesh init failed rank=%d", r);
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = r;
+            pcfg.world_size = 2;
+            pcfg.idle_spin_ns = 2000000ull;
+            pcfg.rsbal_enabled = true;
+            pcfg.enable_direct_mr = true;
+            pcfg.op_timeout_ms = (r == 0 && !dynamic_update) ? r0_timeout_ms : kGpuDirectRingDefaultOpTimeoutMs;
+            CHECK(proxies[r].start(allocs[r].control_host(), &meshes[r], pcfg), "2-rank proxy start failed rank=%d", r);
+            CHECK(proxies[r].direct_mr_active(), "expected Direct-MR active rank=%d", r);
+        }
+        if (dynamic_update) {
+            proxies[0].set_op_timeout_ms(0u);
+            CHECK(proxies[0].op_timeout_ms() == kGpuDirectRingDefaultOpTimeoutMs,
+                  "set_op_timeout_ms(0) must clamp to default 5000 ms");
+            proxies[0].set_op_timeout_ms(r0_timeout_ms);
+            CHECK(proxies[0].op_timeout_ms() == r0_timeout_ms,
+                  "set_op_timeout_ms must update live timeout");
+        }
+
+        std::array<std::vector<float>, 2> tx;
+        for (int r = 0; r < 2; ++r) {
+            tx[r].resize(kElems);
+            for (size_t i = 0; i < kElems; ++i) tx[r][i] = deterministic_f32(88001ull, r, i);
+        }
+
+        uint64_t seq0 = 0ull;
+        CHECK(ring_host_try_stage_and_submit_f32(
+                  allocs[0].control_host(), tx[0].data(), GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
+                  kElems, kRingFlagDefault, &seq0),
+              "rank 0 PREFILL_RS_F32_TO_BF16 submit failed");
+
+        std::atomic<uint64_t> seq1_atom{0ull};
+        std::thread r1_delayed([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            if (expect_ok) {
+                uint64_t s1 = 0ull;
+                if (ring_host_try_stage_and_submit_f32(
+                        allocs[1].control_host(), tx[1].data(), GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
+                        kElems, kRingFlagDefault, &s1)) {
+                    seq1_atom.store(s1, std::memory_order_release);
+                }
+            }
+        });
+
+        auto* ctrl0 = allocs[0].control_host();
+        if (!expect_ok) {
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            while (ring_host_load_acquire_u32(&ctrl0->fault) == 0u &&
+                   std::chrono::steady_clock::now() < dl) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            const uint32_t fault0 = ring_host_load_acquire_u32(&ctrl0->fault);
+            CHECK(fault0 == kRingStatusTimeout,
+                  "expected kRingStatusTimeout (5) with 100 ms timeout vs 350 ms peer stall, got %u", fault0);
+        } else {
+            CHECK(ring_host_wait_slot(ctrl0, seq0, 2500u),
+                  "rank 0 failed to complete PREFILL_RS_F32 across 350 ms stall with 1500 ms timeout");
+            CHECK(ring_host_load_acquire_u32(&ctrl0->fault) == 0u,
+                  "expected zero fault on rank 0 after delayed peer recovery");
+            r1_delayed.join();
+            const uint64_t seq1 = seq1_atom.load(std::memory_order_acquire);
+            CHECK(seq1 == seq0, "rank 1 submit seq mismatch");
+            CHECK(ring_host_wait_slot(allocs[1].control_host(), seq1, 2500u),
+                  "rank 1 failed to complete PREFILL_RS_F32");
+            CHECK(proxies[0].wait_direct_sends_drained(), "rank 0 sends did not drain");
+            CHECK(proxies[1].wait_direct_sends_drained(), "rank 1 sends did not drain");
+            const auto& slot0 = ctrl0->slots[ring_slot_index(seq0, ctrl0->initial_seq)];
+            const float* rx0 = reinterpret_cast<const float*>(slot0.rx_buf[0]);
+            for (size_t i = 0; i < kElems; ++i) {
+                CHECK(f32_bits(rx0[i]) == f32_bits(tx[1][i]), "rank 0 rx bit diff at %zu", i);
+            }
+        }
+        if (r1_delayed.joinable()) r1_delayed.join();
+        for (int r = 0; r < 2; ++r) proxies[r].stop();
+    };
+
+    run_delayed_peer_case(/*r0_timeout_ms=*/100u, /*dynamic_update=*/false, /*expect_ok=*/false);
+    run_delayed_peer_case(/*r0_timeout_ms=*/1500u, /*dynamic_update=*/true, /*expect_ok=*/true);
+
+    std::printf("[PASS] test_link_guard_op_timeout_and_send_credit_backoff (5s/30s policy, 30M backoff=%.2fs, 350ms stall 100ms->timeout(5) & 1500ms->OK)\n",
+                static_cast<double>(total_sleep_ns) * 1e-9);
+}
+
 int main() {
     std::printf("=== ds41-fast Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring Host Tests ===\n");
     test_allocator_and_layout();
@@ -5379,6 +5515,7 @@ int main() {
     test_row_rounded_idx_a2a_pipeline_and_pairwise_sync();
     test_first_fault_code_preserved();
     test_overflow_safe_transfer_bounds_and_sched_fifo_guard();
+    test_link_guard_op_timeout_and_send_credit_backoff();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

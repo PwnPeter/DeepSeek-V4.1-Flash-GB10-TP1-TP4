@@ -119,8 +119,11 @@ void test_env_gates_and_policy() {
 
     CHECK(can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, 80, ds41::kHiddenSize),
           "Direct-MR 1-Wave eligible for M=80 (C16)");
-    CHECK(!can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, 129, ds41::kHiddenSize),
-          "Direct-MR 1-Wave rejects M > 128");
+    CHECK(can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, 129, ds41::kHiddenSize) &&
+          can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, ds41::kMaxVerifyRows, ds41::kHiddenSize),
+          "Direct-MR 1-Wave eligible up to kMaxVerifyRows (M=192, B=64 blk=3)");
+    CHECK(!can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, ds41::kMaxVerifyRows + 1, ds41::kHiddenSize),
+          "Direct-MR 1-Wave rejects M > kMaxVerifyRows");
     CHECK(!can_use_dspark_direct_mr_1wave(true, 4, true, true, true, true, true, true, 5, 4096),
           "Direct-MR 1-Wave rejects H != 5120");
 

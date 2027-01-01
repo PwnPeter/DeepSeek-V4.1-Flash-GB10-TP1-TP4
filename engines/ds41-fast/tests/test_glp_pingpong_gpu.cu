@@ -355,7 +355,9 @@ unsigned long long test_rows(const Layer& l, Rows& pool, size_t* cases, size_t* 
         // Cold 16K chunk; its tail recomputed by resumes at other offsets; first small PP chunk; odd sizes.
         for (const Chunk c : {Chunk{"cold 16384", 0, 16384}, Chunk{"resume 8192", 8192, 8192}, Chunk{"resume 4096", 12288, 4096},
                               Chunk{"resume 4227", 12157, 4227}, Chunk{"cold 16381", 16384, 16381}, Chunk{"cold 8193", 0, 8193}}) {
-            const auto sp = c.m >= 12288 ? ds41::pingpong::compute_h16_asymmetric_split(c.m) : ds41::pingpong::compute_microbatch_split(c.m);
+            const auto sp = c.m >= 12288 ? ds41::pingpong::compute_h16_asymmetric_split(c.m)
+                          : (c.m >= 7168 ? ds41::pingpong::compute_mode1_asymmetric_split(c.m)
+                                         : ds41::pingpong::compute_microbatch_split(c.m));
             if (!sp.valid) { std::fprintf(stderr, "FAIL: split %d\n", c.m); std::exit(3); }
             for (int rank = 0; rank < 4; ++rank) {
                 // Both halves live in one allocation, B directly after A, like d_h4_a_ rows of a rank.

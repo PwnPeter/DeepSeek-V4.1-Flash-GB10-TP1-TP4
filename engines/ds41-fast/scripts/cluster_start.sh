@@ -15,7 +15,7 @@
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --glp-dual-model      Serve both stock (deepseek-v4.1-flash-1214) and Weightless GLP models at once (requires --glp).
 #   --glp-model-name NAME Model ID for the Weightless GLP model (implies --glp-dual-model, requires --glp; default: deepseek-v4.1-flash-1214-weightless).
-#   --max-slots N         Maximum resident slots 1..128 (default: 64, TP=1 and 2: 16; max 64 running).
+#   --max-slots N         Maximum resident slots 1..128 (default: 128, TP=3: 64, TP=1 and 2: 16; active cap follows unless DS41_MAX_ACTIVE_REQUESTS is set).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
 #   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
 #   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB with 3 and 4 nodes).
@@ -47,7 +47,7 @@
 #   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
 #   DS41_GLP_DUAL_MODEL   Serve both stock and Weightless GLP models simultaneously (0|1; default: 0, requires DS41_GLP_FILE)
 #   DS41_GLP_MODEL_NAME   Model ID for the GLP-steered model (implies DS41_GLP_DUAL_MODEL=1, requires DS41_GLP_FILE)
-#   DS41_MAX_SLOTS        Concurrent+parked slots 1..128      (default: 64, TP=1 and 2: 16; max 64 running)
+#   DS41_MAX_SLOTS        Concurrent+parked slots 1..128      (default: 128, TP=3: 64, TP=1 and 2: 16; active cap follows unless DS41_MAX_ACTIVE_REQUESTS is set)
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608, TP=1 and 2: 4194304)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
@@ -80,7 +80,7 @@
 
 set -euo pipefail
 
-VERSION="v0.21.0"
+VERSION="v0.22.1"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -198,7 +198,7 @@ nvme_offload_world() { [[ "$WORLD_SIZE" == 1 || "$WORLD_SIZE" == 2 ]]; }
 DEF_PEERS="198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610"
 DEF_PEERS_RAIL1="192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611"
 DEF_VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
-DEF_MAX_SLOTS=64
+DEF_MAX_SLOTS=128
 DEF_KV_TOKENS=20971520
 DEF_MAX_MODEL_LEN=1048576
 DEF_ENGRAM_CACHE_MIB=8192
@@ -212,6 +212,7 @@ if [[ "$WORLD_SIZE" == 3 ]]; then
   DEF_PEERS="${DEF_PEERS%,*}"
   DEF_PEERS_RAIL1="${DEF_PEERS_RAIL1%,*}"
   [[ "$DS41_TP3_SWITCHED" == 1 ]] || DEF_VERBS="${DEF_VERBS},rocep1s0f1:3,roceP2p1s0f1:3"
+  DEF_MAX_SLOTS=64
   DEF_KV_TOKENS=8388608
   DEF_ENGRAM_CACHE_MIB=2048
 elif nvme_offload_world; then
@@ -641,9 +642,9 @@ warn_legacy_config() {
   local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.20.4 check.
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.22.0 check.
     check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
-    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[0-4]|v0[6-9]0|v01[0-9]|v020[0-4]) ]]; then
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[0-4]|v0\.21\.0|v0\.22\.0|v0[6-9]0|v01[0-9]|v020[0-4]|v0210|v0220) ]]; then
       old_bins+=("$base")
     fi
   done
@@ -1017,8 +1018,8 @@ A="$(avail_mib)"
 if [ "$WORLD_SIZE" -ge 3 ]; then # the whole pack goes into memory. Too little would only show when the watchdog ends the server while it loads.
   PACK_BYTES="$(stat -L -c %s "$PACK_DIR/rank$RANK.ds41")" || fail "cannot stat $PACK_DIR/rank$RANK.ds41"
   PACK_MIB=$((PACK_BYTES / 1048576))
-  # REST_MIB is a careful minimum for the rest of the start (default settings take 10.5 and 6.3 GiB). The engine keeps 512 MiB more free than the watchdog.
-  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6000; else REST_MIB=3000; fi
+  # REST_MIB is a careful minimum for the rest of the start (default settings take ~11.1 and 6.3 GiB). The engine keeps 512 MiB more free than the watchdog.
+  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6640; else REST_MIB=3000; fi
   KEEP_MIB=$((MIN_FREE_MIB + 512))
   [ "$A" -ge $((PACK_MIB + REST_MIB + KEEP_MIB)) ] \
     || fail "MemAvailable $A MiB is too little: the pack takes $PACK_MIB MiB, the rest of the start $REST_MIB MiB, and $KEEP_MIB MiB stay free (DS41_MIN_FREE_MIB=$MIN_FREE_MIB)"
@@ -1297,6 +1298,35 @@ PY" "$1" "$DS41_PEERS" "$DS41_VERBS"
   echo "chain pre-flight OK (active rails 2/4/2, TCP control and QP setup)"
 fi
 read -r ref_bin ref_lib ref_man ref_tok ref_glp <<<"$ref"
+# Optional fail-closed digest pinning & local checkout-vs-deployed build mismatch guard.
+if [[ -n "${DS41_EXPECT_BIN_SHA256:-}" && "$ref_bin" != "${DS41_EXPECT_BIN_SHA256}"* ]]; then
+  die "pre-flight digest mismatch: deployed ds41-serve (${ref_bin}) does not match DS41_EXPECT_BIN_SHA256 (${DS41_EXPECT_BIN_SHA256}); nothing started"
+fi
+if [[ -n "${DS41_EXPECT_LIB_SHA256:-}" && "$ref_lib" != "${DS41_EXPECT_LIB_SHA256}"* ]]; then
+  die "pre-flight digest mismatch: deployed libds41_fast.so (${ref_lib}) does not match DS41_EXPECT_LIB_SHA256 (${DS41_EXPECT_LIB_SHA256}); nothing started"
+fi
+if [[ "${DS41_CHECK_LOCAL_BUILD:-0}" != "0" ]]; then
+  local_build_dir="$(cd "$SCRIPT_DIR/.." && pwd -P)/build"
+  check_local_artifact() {
+    local label="$1" local_path="$2" deployed_sha="$3"
+    [[ -f "$local_path" ]] || return 0
+    local local_sha=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      local_sha="$(sha256sum "$local_path" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      local_sha="$(shasum -a 256 "$local_path" | awk '{print $1}')"
+    fi
+    [[ -n "$local_sha" && "$local_sha" != "$deployed_sha" ]] || return 0
+    local msg="deployed ${label} (${deployed_sha:0:12}) differs from local checkout ${local_path} (${local_sha:0:12})"
+    if [[ "${DS41_CHECK_LOCAL_BUILD}" == "strict" || "${DS41_CHECK_LOCAL_BUILD}" == "1" ]]; then
+      die "pre-flight checkout-binary mismatch: ${msg}; rebuild/sync or unset DS41_CHECK_LOCAL_BUILD; nothing started"
+    else
+      echo "WARNING: checkout-binary mismatch: ${msg}" >&2
+    fi
+  }
+  check_local_artifact "ds41-serve" "$local_build_dir/ds41-serve" "$ref_bin"
+  check_local_artifact "libds41_fast.so" "$local_build_dir/libds41_fast.so" "$ref_lib"
+fi
 echo "pre-flight OK (ds41-serve ${ref_bin}, libds41_fast.so ${ref_lib}, manifest ${ref_man}, tokenizer ${ref_tok}${DS41_GLP_FILE:+, glp ${ref_glp}})"
 
 trap 'abort_start "interrupted"' INT TERM

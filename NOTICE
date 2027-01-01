@@ -4,11 +4,13 @@ Copyright (c) 2026 PwnPeter
 All engine optimizations, promoted SM 12.1a decode defaults, 0-ULP register-spill
 elimination across SM 12.1a hot kernels, fast adapt_blk speculative warmup,
 CU_MEM_HOST_NUMA RoCE transport staging, full native open 2-cable TP3 chain
-serving with Vision RoCE forwarding (DS41_TP3_CHAIN2=1), opt-in stable-thinking
-prefix encoding, multi-stage Docker/Podman container recipe, custom SM 12.1a
-CUDA kernels, 8-way scan-resistant SLRU Disk-Engram row caching, 2-cable
-net-sircl TP3 runtime integration, build/launch/benchmark scripts, test suites,
-visual assets, and documentation added or modified in this repository are
+serving with Vision RoCE forwarding (DS41_TP3_CHAIN2=1), ScreenBound-inspired
+exact 0-ULP top_p/top_k/min_p CPU sampler fast paths, 128-bit streaming
+ld.global.cs argmax/entropy vectorization, opt-in stable-thinking prefix
+encoding, multi-stage Docker/Podman container recipe, custom SM 12.1a CUDA
+kernels, 8-way scan-resistant SLRU Disk-Engram row caching, 2-cable net-sircl
+TP3 runtime integration, build/launch/benchmark scripts, test suites, visual
+assets, and documentation added or modified in this repository are
 Copyright (c) 2026 PwnPeter.
 
 License Breakdown:
@@ -36,7 +38,7 @@ distributed separately under DeepSeek AI's model license.
 
 Built upon and compatible with the following open-source upstream projects:
 
-- knapcio/ds41-fast (MIT):
+- knapcio/ds41-fast (MIT, harmonized through v0.22.1 + PR #148):
   Primary standalone C++17 / CUDA (sm_121a) / libibverbs / zero-dependency Rust
   DeepSeek-V4.1-Flash inference engine in engines/ds41-fast/.
   https://github.com/knapcio/ds41-fast
@@ -75,3 +77,15 @@ Built upon and compatible with the following open-source upstream projects:
   local-inference-lab/b12x (Apache-2.0):
   Foundational DGX Spark RoCE ring, SM 12.1a kernel, and O_DIRECT designs
   credited in engines/ds41-fast/CREDITS.md and engines/spark-ds41f/.
+
+- MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (Apache-2.0, v1.7.1 / v1.7.2):
+  Clean-room inspiration for hardware bus-bounded post-arrival L2 prefetch
+  (`DS41_L2PF_POST_BOUNDED=1` default-ON using `ld.global.nc.L1::no_allocate.u32`),
+  router 16-byte `X`/`W` alignment guards, and production DSML tool-call recovery
+  (`invoke name="tool_call"` wrapper unwrapping and opt-in `DS41_TOOL_NAME_ALIAS=1`).
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+
+- PlusTen-AI/Mistral-5-Flash-TP2 (Apache-2.0, v1.0.32):
+  Clean-room inspiration for the worker idle-housekeeping zero-spin guard
+  preventing idle control housekeeping commands from arming the busy-spin loop.
+  https://github.com/PlusTen-AI/Mistral-5-Flash-TP2

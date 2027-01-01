@@ -110,7 +110,7 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
             dev(reinterpret_cast<void**>(&d_early_act_fp8_), rows * kEngramFlatDim, "d_early_act_fp8") &&
             dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
             dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&
-            (ew::engram_in_wait_level(world, early_mask_, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")) != 2 ||
+            (ew::engram_in_wait_level(world, early_mask_, std::getenv("DS41_TP2_ENGRAM_IN_WAIT"), tp_policy_.compact_engram) != 2 ||
              dev(reinterpret_cast<void**>(&d_engram_kv_l1_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l1")) &&
             dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * static_cast<size_t>(ew::kSeedMaxRows) * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
             host(reinterpret_cast<void**>(&h_early_tx_), rows * l14_slot * sizeof(__nv_bfloat16), "h_early_tx") &&

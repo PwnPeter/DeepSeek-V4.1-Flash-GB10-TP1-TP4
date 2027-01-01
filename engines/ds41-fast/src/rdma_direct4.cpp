@@ -1,5 +1,7 @@
 #include "ds41_rdma.hpp"
 #include "ds41_ctrl_fastpath.hpp"
+#include "ds41_pinned_mlock.hpp"
+#include "ds41_rdma_relaxed_ordering.hpp"
 
 #include <infiniband/verbs.h>
 #define DS41_ROCE_WITH_IBVERBS 1
@@ -194,6 +196,7 @@ struct DualRailRoceLink::RailState {
     uint32_t     ring_drained_head = 0u;
     uint32_t     ring_drained_count = 0u;
     bool         ring_cq_err = false;
+    uint32_t     ro_mask = kRdmaRoOff;
 
     static inline uint64_t now_monotonic_ns() noexcept {
         return static_cast<uint64_t>(
@@ -281,13 +284,15 @@ struct DualRailRoceLink::RailState {
     bool init(const std::string& dev_name, int requested_gid_idx, bool explicit_gid, uint32_t rail,
               uint8_t* tx, size_t tx_bytes, uint8_t* rx, size_t rx_total_bytes,
               size_t rx_slot_stride, uint32_t psn, const RoceVerbsPolicy& verbs,
-              int l_rank, int p_rank, FirstRdmaCqFaultLatch* latch) {
+              int l_rank, int p_rank, FirstRdmaCqFaultLatch* latch,
+              uint32_t relaxed_ordering_mask) {
         rail_id = rail;
         local_rank = l_rank;
         peer_rank = p_rank;
         fault_latch = latch;
         resolved_gid_idx = -1;
         dev_name_str = dev_name;
+        ro_mask = relaxed_ordering_mask;
         has_pending_r = false;
         ring_drained_head = 0u;
         ring_drained_count = 0u;
@@ -311,9 +316,27 @@ struct DualRailRoceLink::RailState {
         pd = ibv_alloc_pd(ctx);
         if (!pd) return false;
         cq = ibv_create_cq(ctx, 256, nullptr, nullptr, 0);
-        tx_mr = ibv_reg_mr(pd, tx, tx_bytes, IBV_ACCESS_LOCAL_WRITE);
-        rx_mr = ibv_reg_mr(pd, rx, rx_total_bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        constexpr int kIbvRoFlag = kIbvAccessRelaxedOrderingFlag;
+        bool tx_ro_ok = false;
+        bool rx_ro_ok = false;
+        int tx_ro_fb_err = 0;
+        int rx_ro_fb_err = 0;
+        tx_mr = register_mr_with_ro_fallback(
+            [&](int fl) { return ibv_reg_mr(pd, tx, tx_bytes, fl); },
+            IBV_ACCESS_LOCAL_WRITE, RdmaMrKind::kTxPayload, ro_mask, kIbvRoFlag,
+            &tx_ro_ok, &tx_ro_fb_err);
+        rx_mr = register_mr_with_ro_fallback(
+            [&](int fl) { return ibv_reg_mr(pd, rx, rx_total_bytes, fl); },
+            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, RdmaMrKind::kCqeRxPayload, ro_mask, kIbvRoFlag,
+            &rx_ro_ok, &rx_ro_fb_err);
         if (!cq || !tx_mr || !rx_mr) return false;
+        if (ro_mask != kRdmaRoOff) {
+            std::fprintf(stderr,
+                "[ds41_rdma] dev=%s rail=%u relaxed_ordering mask=%u tx_ro=%d(fb=%d) rx_ro=%d(fb=%d) slab_ro=0\n",
+                dev_name.c_str(), rail, ro_mask,
+                tx_ro_ok ? 1 : 0, tx_ro_fb_err,
+                rx_ro_ok ? 1 : 0, rx_ro_fb_err);
+        }
 
         // Stage B W4 (MiaAI-Lab 0111, Apache-2.0): Lockless thread-domain extended verbs
         // (`ibv_alloc_td` + `ibv_alloc_parent_domain` + `ibv_create_qp_ex`) with automatic
@@ -458,12 +481,29 @@ struct DualRailRoceLink::RailState {
             return;
         }
         ctrl_cq = ibv_create_cq(ctx, 256, nullptr, ctrl_comp_ch, 0);
-        ctrl_tx_mr = ibv_reg_mr(pd, ctrl_tx_buf, ds41::ctrl::kRdmaCtrlSlotBytes, IBV_ACCESS_LOCAL_WRITE);
-        ctrl_rx_mr = ibv_reg_mr(pd, ctrl_rx_ring, rx_ring_bytes,
-                                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        constexpr int kIbvRoFlag = kIbvAccessRelaxedOrderingFlag;
+        bool ctrl_tx_ro_ok = false;
+        bool ctrl_rx_ro_ok = false;
+        int ctrl_tx_fb_err = 0;
+        int ctrl_rx_fb_err = 0;
+        ctrl_tx_mr = register_mr_with_ro_fallback(
+            [&](int fl) { return ibv_reg_mr(pd, ctrl_tx_buf, ds41::ctrl::kRdmaCtrlSlotBytes, fl); },
+            IBV_ACCESS_LOCAL_WRITE, RdmaMrKind::kCtrlTx, ro_mask, kIbvRoFlag,
+            &ctrl_tx_ro_ok, &ctrl_tx_fb_err);
+        ctrl_rx_mr = register_mr_with_ro_fallback(
+            [&](int fl) { return ibv_reg_mr(pd, ctrl_rx_ring, rx_ring_bytes, fl); },
+            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, RdmaMrKind::kCtrlCqeRx, ro_mask, kIbvRoFlag,
+            &ctrl_rx_ro_ok, &ctrl_rx_fb_err);
         if (!ctrl_cq || !ctrl_tx_mr || !ctrl_rx_mr) {
             destroy_ctrl_channel();
             return;
+        }
+        if (ro_mask != kRdmaRoOff) {
+            std::fprintf(stderr,
+                "[ds41_rdma] rail=%u ctrl relaxed_ordering mask=%u ctrl_tx_ro=%d(fb=%d) ctrl_rx_ro=%d(fb=%d)\n",
+                rail_id, ro_mask,
+                ctrl_tx_ro_ok ? 1 : 0, ctrl_tx_fb_err,
+                ctrl_rx_ro_ok ? 1 : 0, ctrl_rx_fb_err);
         }
         ibv_qp_init_attr cqia{};
         cqia.send_cq = ctrl_cq;
@@ -786,7 +826,14 @@ struct DualRailRoceLink::RailState {
     bool register_slab(void* slab_ptr, size_t slab_bytes, uint32_t* rkey_out) {
         deregister_slab();
         if (!pd || !slab_ptr || slab_bytes == 0u) return false;
-        slab_mr = ibv_reg_mr(pd, slab_ptr, slab_bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        // Direct-MR slab carries BOTH payload and in-band `peer_rx_flag` written by
+        // back-to-back RDMA_WRITEs without a CQE -> NEVER enable relaxed ordering here.
+        const int slab_flags = build_rdma_mr_access_flags(
+            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE,
+            RdmaMrKind::kInBandFlagSlab,
+            ro_mask,
+            0);
+        slab_mr = ibv_reg_mr(pd, slab_ptr, slab_bytes, slab_flags);
         if (!slab_mr) return false;
         slab_local_vaddr = reinterpret_cast<uint64_t>(slab_ptr);
         slab_local_bytes = slab_bytes;
@@ -1193,17 +1240,23 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
     const int rail1_gid = (cfg.gid_idx_rail1 == kRoceGidInheritRail0) ? cfg.gid_idx : cfg.gid_idx_rail1;
     const bool rail1_gid_explicit =
         (cfg.gid_idx_rail1 == kRoceGidInheritRail0) ? cfg.gid_explicit_rail0 : cfg.gid_explicit_rail1;
+    const uint32_t ro_mask = rdma_relaxed_ordering_mask_from_env(cfg.world_size);
     uint32_t base_psn = cfg.is_server ? 0x1000u : 0x2000u;
-    const auto init_rails = [&] {
+    const auto init_rails = [&](const char* tx_tag, const char* rx_tag) {
         if (!tx_buf_ || !rx_buf_) return false;
         std::memset(tx_buf_, cfg.is_server ? 0x33 : 0x55, buf_bytes_);
         std::memset(rx_buf_, 0, rx_total_bytes);
+        rx_total_bytes_ = rx_total_bytes;
+        tx_mlocked_ = ds41::pinned_mlock::maybe_mlock_before_register(
+            tx_buf_, buf_bytes_, tx_tag, /*read_only=*/false).locked;
+        rx_mlocked_ = ds41::pinned_mlock::maybe_mlock_before_register(
+            rx_buf_, rx_total_bytes, rx_tag, /*read_only=*/false).locked;
         r0_ = new RailState();
         r1_ = new RailState();
         return r0_->init(cfg.rail0_dev, rail0_gid, rail0_gid_explicit, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes,
-                         rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_) &&
+                         rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask) &&
                r1_->init(cfg.rail1_dev, rail1_gid, rail1_gid_explicit, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes,
-                         rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_);
+                         rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask);
     };
 
     bool mr_ready = false;
@@ -1211,7 +1264,7 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
         free_fn_ = cfg.free_fn;
         tx_buf_ = static_cast<uint8_t*>(cfg.alloc_fn(buf_bytes_));
         rx_buf_ = static_cast<uint8_t*>(cfg.alloc_fn(rx_total_bytes));
-        mr_ready = init_rails();
+        mr_ready = init_rails("rdma_tx_custom", "rdma_rx_custom");
     }
 #if defined(DS41_USE_CUDART) || defined(__CUDACC__)
     else {
@@ -1220,7 +1273,7 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
                 !alloc_host_numa_buffer(rx_total_bytes, rx_alloc_, prefer_vmm)) return false;
             tx_buf_ = static_cast<uint8_t*>(tx_alloc_.host_ptr);
             rx_buf_ = static_cast<uint8_t*>(rx_alloc_.host_ptr);
-            return init_rails();
+            return init_rails("rdma_tx_custom", "rdma_rx_custom");
         };
         mr_ready = init_mapped(true);
         // A NIC can reject an otherwise valid VMM mapping. Retry both MRs with ordinary pinned memory.
@@ -1243,7 +1296,7 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
         rx_alloc_.total_bytes = rx_alloc_.aligned_bytes = rx_total_bytes;
         tx_buf_ = static_cast<uint8_t*>(tx_alloc_.host_ptr);
         rx_buf_ = static_cast<uint8_t*>(rx_alloc_.host_ptr);
-        if (!init_rails()) {
+        if (!init_rails("rdma_tx", "rdma_rx")) {
             disconnect();
             return false;
         }
@@ -1302,6 +1355,15 @@ void DualRailRoceLink::release_rails() {
     // Drop both registrations before freeing either allocation, including after a partial init.
     if (r0_) { r0_->destroy(); delete r0_; r0_ = nullptr; }
     if (r1_) { r1_->destroy(); delete r1_; r1_ = nullptr; }
+    if (tx_buf_ && tx_mlocked_) {
+        ds41::pinned_mlock::best_effort_munlock_range(tx_buf_, buf_bytes_);
+    }
+    if (rx_buf_ && rx_mlocked_) {
+        ds41::pinned_mlock::best_effort_munlock_range(rx_buf_, rx_total_bytes_);
+    }
+    tx_mlocked_ = false;
+    rx_mlocked_ = false;
+    rx_total_bytes_ = 0;
     if (free_fn_) {
         if (tx_buf_) free_fn_(tx_buf_);
         if (rx_buf_) free_fn_(rx_buf_);

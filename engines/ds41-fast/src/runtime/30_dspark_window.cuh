@@ -30,17 +30,32 @@ bool Ds41Tp4Runtime::commit_slot_tap_from_batch(
     }
 
     const size_t tap_elems = static_cast<size_t>(dspark_num_taps_) * kHiddenSize;
+    __nv_bfloat16* const dst_taps = d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems;
+    const __nv_bfloat16* const src_taps = d_batch_taps_ + static_cast<size_t>(batch_row) * tap_elems;
+    __nv_bfloat16* const dst_hid = d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize;
+    const __nv_bfloat16* const src_hid = d_batch_last_hidden_ + static_cast<size_t>(batch_row) * kHiddenSize;
+    static_assert((kHiddenSize % 8) == 0, "kHiddenSize must be 16-byte aligned in BF16");
+    if ((tap_elems % 8u) == 0u &&
+        (reinterpret_cast<uintptr_t>(dst_taps) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(src_taps) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(dst_hid) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(src_hid) & 15u) == 0u) {
+        rt_commit_slot_tap_and_hidden_kernel<<<16, 256, 0, stream_>>>(
+            reinterpret_cast<uint4*>(dst_taps),
+            reinterpret_cast<const uint4*>(src_taps),
+            tap_elems / 8u,
+            reinterpret_cast<uint4*>(dst_hid),
+            reinterpret_cast<const uint4*>(src_hid),
+            static_cast<size_t>(kHiddenSize) / 8u);
+        return check_cuda(cudaGetLastError(), "rt_commit_slot_tap_and_hidden_kernel", err_out);
+    }
     if (!check_cuda(cudaMemcpyAsync(
-            d_slot_taps_ + static_cast<size_t>(slot_id) * tap_elems,
-            d_batch_taps_ + static_cast<size_t>(batch_row) * tap_elems,
-            tap_elems * sizeof(__nv_bfloat16),
+            dst_taps, src_taps, tap_elems * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream_), "D2D commit_slot_tap", err_out)) {
         return false;
     }
     if (!check_cuda(cudaMemcpyAsync(
-            d_slot_last_hidden_ + static_cast<size_t>(slot_id) * kHiddenSize,
-            d_batch_last_hidden_ + static_cast<size_t>(batch_row) * kHiddenSize,
-            static_cast<size_t>(kHiddenSize) * sizeof(__nv_bfloat16),
+            dst_hid, src_hid, static_cast<size_t>(kHiddenSize) * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream_), "D2D commit_slot_hidden", err_out)) {
         return false;
     }
@@ -600,11 +615,14 @@ bool Ds41Tp4Runtime::defer_dspark_window_from_batch(
 
 // Taps -> main_proj (sharded unless force_local_main_proj) -> main_norm -> MXFP8.
 // Both sharded and local paths accumulate sequentially in K and are 0-ULP identical.
+// When `d_src_rows != nullptr`, quantize directly from indexed rows of `d_taps` via
+// `launch_gather_quant_taps`, eliminating the intermediate BF16 gather write and reread.
 bool Ds41Tp4Runtime::project_dspark_seed_main(
     const __nv_bfloat16* d_taps,
     int count,
     std::string* err_out,
-    bool force_local_main_proj
+    bool force_local_main_proj,
+    const int32_t* d_src_rows
 ) {
     ScopedLinearCfgOverride dspark_lin_cfg(
         dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
@@ -617,14 +635,23 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
     // (`M = 1..128`) so split seed fragments (e.g. 128+1) match bit-for-bit without GEMV warp-sum drift.
     const bool force_seq_k = !dspark_cfg_.tc_decode_gemv;
     const bool use_shard_main = !force_local_main_proj && should_shard_dspark_main_proj(count);
+    if (d_src_rows != nullptr) {
+        launch_gather_quant_taps(
+            d_taps, d_src_rows, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, tap_dim, stream_);
+    } else {
+        launch_act_quant_mxfp8(
+            d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, tap_dim, stream_);
+    }
     if (use_shard_main) {
         const int W = weights_->world_size();
         const auto rows = ds41::sharded::row_shard(H, weights_->rank(), W); // 1280 on each of four ranks
         const int n_local = rows.rows;
         const int row_off = rows.first;
-        launch_linear_fp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                          dsp.main_proj, d_sharded_ag_tx_, true,
-                          count, n_local, tap_dim, row_off, 0, stream_, force_seq_k);
+        launch_linear_fp8_prequant(
+            d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+            dsp.main_proj, d_sharded_ag_tx_, true,
+            count, n_local, tap_dim, row_off, 0, stream_,
+            1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
         const size_t elems_per_rank = static_cast<size_t>(count) * static_cast<size_t>(rows.slot);
         if (count == 1 && W == kWorldSize) {
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_dspark_seed_x_, elems_per_rank, stream_, err_out)) {
@@ -639,8 +666,10 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
                     "DSpark main_proj unpack", err_out)) return false;
         }
     } else {
-        launch_linear_fp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                          dsp.main_proj, d_dspark_seed_x_, true, count, H, tap_dim, 0, 0, stream_, force_seq_k);
+        launch_linear_fp8_prequant(
+            d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
+            dsp.main_proj, d_dspark_seed_x_, true, count, H, tap_dim, 0, 0, stream_,
+            1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
     }
     if (dspark_cfg_.fast_p17f && H == kHiddenSize) {
         ds41::dspark_p17f::dspark_main_norm_quant_5120_kernel<><<<count, 256, 0, stream_>>>(
@@ -672,7 +701,8 @@ bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
     const int32_t* h_positions,
     int count,
     std::string* err_out,
-    bool force_local_main_proj
+    bool force_local_main_proj,
+    const int32_t* d_src_rows
 ) {
     if (!has_dspark() || count <= 0) return true;
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
@@ -747,7 +777,7 @@ bool Ds41Tp4Runtime::seed_dspark_window_from_taps_dev(
         }
     }
 
-    if (!project_dspark_seed_main(d_taps, count, err_out, force_local_main_proj)) return fail_seed();
+    if (!project_dspark_seed_main(d_taps, count, err_out, force_local_main_proj, d_src_rows)) return fail_seed();
     for (int m = 0; m < dsp.num_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
         launch_dspark_seed_wkv(m, count, d_dspark_seed_kv_);
@@ -917,7 +947,6 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
     // until the enclosing synchronization and fault check.
     InflightDsparkWinGuard eager_commit_guard{this, true};
     const int tap_dim = weights_->dspark().num_taps * kHiddenSize;
-    const int gather_blocks = ((tap_dim & 7) == 0) ? (((tap_dim >> 3) + 255) / 256) : ((tap_dim + 255) / 256);
     for (int c0 = 0; c0 < count; c0 += kSwaWindow) {
         const int nc = std::min(kSwaWindow, count - c0);
         bool contiguous_rows = true;
@@ -929,6 +958,7 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
             }
         }
         const __nv_bfloat16* d_src_taps = nullptr;
+        const int32_t* d_src_rows = nullptr;
         if (contiguous_rows) {
             // Zero-copy fast path: rows are contiguous inside d_batch_taps_!
             d_src_taps = d_batch_taps_ + static_cast<size_t>(r0) * tap_dim;
@@ -939,16 +969,13 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
                 invalidate_dspark_win_slots(slot_ids + c0, nc);
                 return false;
             }
-            rt_gather_slot_taps_kernel<<<dim3(gather_blocks, nc), 256, 0, stream_>>>(
-                d_batch_taps_, d_dspark_seed_row_, d_dspark_seed_taps_, nc, tap_dim);
-            if (!check_cuda(cudaGetLastError(), "rt_gather_slot_taps_kernel", err_out)) {
-                invalidate_dspark_win_slots(slot_ids + c0, nc);
-                return false;
-            }
-            d_src_taps = d_dspark_seed_taps_;
+            // Direct indexed quantization from d_batch_taps_ via d_dspark_seed_row_,
+            // skipping the intermediate BF16 gather into d_dspark_seed_taps_.
+            d_src_taps = d_batch_taps_;
+            d_src_rows = d_dspark_seed_row_;
         }
         if (!seed_dspark_window_from_taps_dev(
-                d_src_taps, slot_ids + c0, positions + c0, nc, err_out, force_local_main_proj)) {
+                d_src_taps, slot_ids + c0, positions + c0, nc, err_out, force_local_main_proj, d_src_rows)) {
             return false;
         }
     }
@@ -1354,7 +1381,9 @@ ds41::lmhead_g16::HeadCaps Ds41Tp4Runtime::lm_head_caps() const noexcept {
     c.certified     = env_batch_invariant_exact() == 0 || env_cert_int8_in_binv();
     c.g16           = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == hw.rows;
     c.g16_max_rows  = lmhead_g16_max_rows_;
-    c.g16_parts_max = ds41::m192_fast::head_parts_max_rows(decode_m192_mask_, lmhead_g16_max_rows_);
+    c.g16_parts_max = ds41::wide_decode::g16_parts_max_rows(
+        ds41::m192_fast::head_parts_max_rows(decode_m192_mask_, lmhead_g16_max_rows_),
+        cfg_.decode_max_m, cfg_.max_active_reqs);
     c.int8          = int8 != nullptr && int8->vocab_local == hw.rows;
     c.int8_max_m    = cert_int8_max_m_;
     return c;

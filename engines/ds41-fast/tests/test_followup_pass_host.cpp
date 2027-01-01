@@ -137,15 +137,21 @@ void test_cases() {
     CHECK(fp::rows_to_share(true, true, false, 300, 100) == 0);  // crosses a cold chunk boundary
     CHECK(fp::rows_to_share(true, true, false, 1, 1) == 0);
     unsetenv("DS41_FOLLOWUP_SHARED");
-    CHECK(!fp::enabled_from_env());
-    for (const char* v : {"0", "", "2", "on"}) { setenv("DS41_FOLLOWUP_SHARED", v, 1); CHECK(!fp::enabled_from_env()); }
+    CHECK(fp::enabled_from_env(4));
+    for (int w : {1, 2, 3}) CHECK(!fp::enabled_from_env(w));
+    for (const char* v : {"0", "2", "on"}) {
+        setenv("DS41_FOLLOWUP_SHARED", v, 1);
+        for (int w = 1; w <= 4; ++w) CHECK(!fp::enabled_from_env(w));
+    }
+    setenv("DS41_FOLLOWUP_SHARED", "", 1);
+    CHECK(fp::enabled_from_env(4) && !fp::enabled_from_env(2));
     setenv("DS41_FOLLOWUP_SHARED", "1", 1);
-    CHECK(fp::enabled_from_env());
+    for (int w = 1; w <= 4; ++w) CHECK(fp::enabled_from_env(w));
     unsetenv("DS41_FOLLOWUP_SHARED");
     unsetenv("DS41_FOLLOWUP_SHARED_ROWS");
     CHECK(fp::max_rows_from_env() == fp::kMaxRows);
-    for (const char* v : {"", "0", "3", "-5", "x", "2048", "99999"}) { setenv("DS41_FOLLOWUP_SHARED_ROWS", v, 1); CHECK(fp::max_rows_from_env() == fp::kMaxRows); }
-    for (int v : {4, 639, 640, 1023, 1024, 2047}) { setenv("DS41_FOLLOWUP_SHARED_ROWS", std::to_string(v).c_str(), 1); CHECK(fp::max_rows_from_env() == v); }
+    for (const char* v : {"", "0", "3", "-5", "x", "4096", "99999"}) { setenv("DS41_FOLLOWUP_SHARED_ROWS", v, 1); CHECK(fp::max_rows_from_env() == fp::kMaxRows); }
+    for (int v : {4, 639, 640, 1023, 1024, 2048, 4095}) { setenv("DS41_FOLLOWUP_SHARED_ROWS", std::to_string(v).c_str(), 1); CHECK(fp::max_rows_from_env() == v); }
     unsetenv("DS41_FOLLOWUP_SHARED_ROWS");
     CHECK((rows_per_pass(four(250), true, 639) == V{500, 500})); // the limit of a test
     CHECK(fp::startup_tag(false) == 0u && fp::startup_tag(true) != 0u);
@@ -239,12 +245,14 @@ void test_adaptive_beside_answer_cap(const char* argv0) {
     CHECK(fp::beside_answer_max_rows(4) == 1024);
 
     for (int w : {1, 2, 3, 4}) {
-        // No active decode: full configured cap up to 2,048
+        // No active decode: full configured cap up to kMaxRows (4,096)
         CHECK(fp::effective_max_rows(2048, w, /*has_active_decoders=*/false) == 2048);
-        CHECK(fp::effective_max_rows(4096, w, /*has_active_decoders=*/false) == 2048);
+        CHECK(fp::effective_max_rows(4096, w, /*has_active_decoders=*/false) == 4096);
+        CHECK(fp::effective_max_rows(8192, w, /*has_active_decoders=*/false) == 4096);
         CHECK(fp::effective_max_rows(500, w, /*has_active_decoders=*/false) == 500);
-        // Active decode: bounded by beside_answer_max_rows(w) AND respects lower explicit cap
+        // Active decode without high slack: bounded by beside_answer_max_rows(w) AND respects lower explicit cap
         CHECK(fp::effective_max_rows(2048, w, /*has_active_decoders=*/true) == fp::beside_answer_max_rows(w));
+        CHECK(fp::effective_max_rows(4096, w, /*has_active_decoders=*/true) == fp::beside_answer_max_rows(w));
         CHECK(fp::effective_max_rows(400, w, /*has_active_decoders=*/true) == 400);
     }
 
@@ -280,11 +288,15 @@ void test_adaptive_beside_answer_cap(const char* argv0) {
     CHECK((rows_per_pass(make_chats(64, 32), true, fp::effective_max_rows(2048, 4, false)) == V{2048}));
 
     // 5. Pure group-boundary yield helper & P1 scheduler counterexamples
-    //   5a. Default DS41_FOLLOWUP_SHARED=0 preserves exact legacy share_on behavior.
+    //   5a. Default DS41_FOLLOWUP_SHARED=0 preserves exact legacy share_on behavior;
+    //       cold short bursts yield by default when outside burst budget (`cold_burst_budget_open=false`)
+    //       and proceed within the unified TP4 burst pass budget (`cold_burst_budget_open=true`).
     CHECK(!fp::should_yield_before_group(false, false, false, true,  true,  false, false, 1920, 639));
     CHECK( fp::should_yield_before_group(true,  false, false, true,  true,  false, false, 1920, 639));
     CHECK(!fp::should_yield_before_group(true,  false, true,  true,  true,  false, false, 1920, 639));
     CHECK(!fp::should_yield_before_group(true,  false, false, true,  false, false, false, 1920, 639));
+    CHECK( fp::should_yield_before_group(false, true,  false, false, true,  false, false, 3435, 1024, false));
+    CHECK(!fp::should_yield_before_group(false, true,  false, false, true,  false, false, 3435, 1024, true));
 
     //   5b. P1 #2: Step starts idle (planned_for_active_decoders=false) with two 1,920-row follow-up
     //       groups planned; group 0 runs in full. If group 0 leaves live decoders, group 1 MUST yield
@@ -479,7 +491,89 @@ void test_adaptive_beside_answer_cap(const char* argv0) {
         CHECK(older_ran_at_step == 1);
     }
 
-    // 6. CWD-independent source-level pins verifying 10_step_common.cuh and 12_step_tp4.cuh wiring
+    // 6. Adaptive 4,096-row idle / high-slack burst cap + runtime tap/BINV bounds + 64x300 wave model
+    {
+        CHECK(fp::kMaxRows == 4096);
+        CHECK(fp::kRecordRows == 4096); // matches agreed 4,096-row BINV/tap capacity for follow-up passes
+
+        // runtime_batch_cap: 0 extra VRAM when followup_on==false; 4096 when followup_on==true & env_cap==0;
+        // respects explicit DS41_PREFILL_BATCH_CAP (1024, 4096, 8192) and max_m ceiling.
+        CHECK(fp::runtime_batch_cap(false, 0, 16384) == 0);
+        CHECK(fp::runtime_batch_cap(false, 4096, 16384) == 4096);
+        CHECK(fp::runtime_batch_cap(false, 8192, 16384) == 8192);
+        CHECK(fp::runtime_batch_cap(true, 0, 16384) == 4096);
+        CHECK(fp::runtime_batch_cap(true, 0, 2048) == 2048);
+        CHECK(fp::runtime_batch_cap(true, 1024, 16384) == 1024);
+        CHECK(fp::runtime_batch_cap(true, 4096, 16384) == 4096);
+        CHECK(fp::runtime_batch_cap(true, 8192, 16384) == 8192);
+        CHECK(ds41::prefill_batch_cap::runtime_tap_cap(fp::runtime_batch_cap(false, 0, 16384), 16384) == 2048);
+        CHECK(ds41::prefill_batch_cap::runtime_tap_cap(fp::runtime_batch_cap(true, 0, 16384), 16384) == 4096);
+        CHECK(ds41::prefill_batch_cap::runtime_tap_cap(fp::runtime_batch_cap(true, 8192, 16384), 16384) == 8192);
+
+        // High prefill slack gate: only resident W >= 3 with explicit slack >= kHighSlackBudgetMinMs.
+        CHECK(!fp::has_high_prefill_slack(1, true, 500.0));
+        CHECK(!fp::has_high_prefill_slack(2, true, 500.0));
+        CHECK(!fp::has_high_prefill_slack(4, false, 500.0));
+        CHECK(!fp::has_high_prefill_slack(4, true, fp::kHighSlackBudgetMinMs - 0.1));
+        CHECK( fp::has_high_prefill_slack(3, true, fp::kHighSlackBudgetMinMs));
+        CHECK( fp::has_high_prefill_slack(4, true, 400.0));
+
+        // Pause-safe caps (512 / 639 / 1024) are strictly preserved beside active decoders without high slack,
+        // and W <= 2 NEVER exceeds 512 / 639 beside active decoders even if high_prefill_slack is true.
+        CHECK(fp::effective_max_rows(4096, 1, true, false) == 512);
+        CHECK(fp::effective_max_rows(4096, 1, true, true)  == 512);
+        CHECK(fp::effective_max_rows(4096, 2, true, false) == 639);
+        CHECK(fp::effective_max_rows(4096, 2, true, true)  == 639);
+        CHECK(fp::effective_max_rows(4096, 3, true, false) == 1024);
+        CHECK(fp::effective_max_rows(4096, 4, true, false) == 1024);
+        CHECK(fp::effective_max_rows(4096, 3, true, true)  == 4096);
+        CHECK(fp::effective_max_rows(4096, 4, true, true)  == 4096);
+        CHECK(fp::effective_max_rows(4096, 4, false, false) == 4096);
+
+        // Provenance: follow-up passes within kRecordRows (4,096) record provenance so Turn 2+ hits
+        // micro_continuation_gate / L20 checkpoints; > 4,096 stays conservative.
+        CHECK( pr::packed_batch_records_provenance(true, 2048, true, fp::kRecordRows));
+        CHECK( pr::packed_batch_records_provenance(true, 3900, true, fp::kRecordRows));
+        CHECK( pr::packed_batch_records_provenance(true, 4096, true, fp::kRecordRows));
+        CHECK(!pr::packed_batch_records_provenance(true, 4097, true, fp::kRecordRows));
+
+        // 64 x 300-row adopted suffix wave simulation (fixed 145 ms/pass, 0.025 ms/batched row,
+        // 0.049 ms/solo row, 30 ms decode per step after first live stream):
+        //   - Legacy 2,048 idle / 1,024 beside: 21 passes (6 + 19*3 + 1) -> p50 1,937.5 ms, max 4,102.2 ms.
+        //   - 4,096 idle + high-slack resident: 5 passes (13+13+13+13+12) -> p50 757.5 ms, max 1,295.0 ms.
+        auto simulate_64x300 = [&](int max_cfg, bool high_slack) -> std::pair<double, double> {
+            std::vector<Chat> wave = make_chats(64, 300, 32768);
+            ds41::PrefillFairness fair;
+            auto order = ds41::PrefillOrder::from_env();
+            order.one_group = true;
+            std::vector<double> finish;
+            double now = 0.0;
+            bool live = false;
+            for (int step = 0; step < 64; ++step) {
+                const int cap = fp::effective_max_rows(max_cfg, 4, live, high_slack);
+                const Step s = plan_step(wave, true, cap, fair, order);
+                if (s.groups.empty()) break;
+                CHECK(s.groups.size() == 1u);
+                const auto& g = s.groups[0];
+                const bool batched = g.count > 1u;
+                now += 145.0 + (batched ? 0.025 : 0.049) * static_cast<double>(g.total_tokens);
+                for (size_t k = 0; k < g.count; ++k) finish.push_back(now);
+                const bool more_left = std::any_of(wave.begin(), wave.end(), [](const Chat& c) { return c.left > 0; });
+                if (live && more_left) now += 30.0;
+                live = true;
+            }
+            CHECK(finish.size() == 64u);
+            const double p50 = 0.5 * (finish[31] + finish[32]);
+            const double mx  = finish[63];
+            return {p50, mx};
+        };
+        const auto [p50_2k, max_2k] = simulate_64x300(2048, false);
+        const auto [p50_4k, max_4k] = simulate_64x300(4096, true);
+        CHECK(std::abs(p50_2k - 1937.5) < 1e-6 && std::abs(max_2k - 4102.2) < 1e-6);
+        CHECK(std::abs(p50_4k - 757.5)  < 1e-6 && std::abs(max_4k - 1295.0) < 1e-6);
+    }
+
+    // 7. CWD-independent source-level pins verifying 10_step_common.cuh, 12_step_tp4.cuh, and 22_init_lifecycle.cuh wiring
     namespace fs = std::filesystem;
     auto find_repo_root = [&]() -> fs::path {
         const std::vector<fs::path> seeds = {
@@ -513,10 +607,16 @@ void test_adaptive_beside_answer_cap(const char* argv0) {
     const std::string step = read_all("src/engine/12_step_tp4.cuh");
     CHECK(step.find("ds41::followup_pass::effective_max_rows(") != std::string::npos);
     CHECK(step.find("ds41::followup_pass::should_yield_before_group(") != std::string::npos);
+    CHECK(step.find("ds41::followup_pass::has_high_prefill_slack(") != std::string::npos);
+    CHECK(step.find("ds41::followup_pass::kRecordRows") != std::string::npos);
+    CHECK(step.find("followup_hw_cap") != std::string::npos);
     CHECK(step.find("followup_beside_cap") != std::string::npos);
     CHECK(step.find("for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;") == std::string::npos);
+    const std::string init = read_all("src/runtime/22_init_lifecycle.cuh");
+    CHECK(init.find("ds41::followup_pass::runtime_batch_cap(") != std::string::npos);
     const std::string common = read_all("src/engine/10_step_common.cuh");
-    CHECK(common.find("|| engine->followup_shared;") != std::string::npos);
+    CHECK(common.find("|| engine->followup_shared;") == std::string::npos);
+    CHECK(common.find("(engine->followup_shared && !tp4_followup_default);") != std::string::npos);
     const std::string capi = read_all("src/engine/14_c_api.cuh");
     CHECK(capi.find("!eng->l20_ckpt_enabled") == std::string::npos);
     CHECK(capi.find("and DS41_L20_CKPT=0") == std::string::npos);

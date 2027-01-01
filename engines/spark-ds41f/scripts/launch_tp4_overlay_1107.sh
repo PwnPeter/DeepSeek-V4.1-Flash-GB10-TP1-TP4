@@ -9,7 +9,7 @@
 #   MODEL_HUB_DIR="/path/to/huggingface/hub"
 #   MODEL_SNAPSHOT="/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe"
 #   CACHE_DIR="/path/to/cache/deepseek41"
-#   OVERLAY_DIR="/path/to/DeepSeek-V4.1-Flash-GB10-TP3-TP4/overlay"
+#   OVERLAY_DIR="/path/to/DeepSeek-V4.1-Flash-GB10-TP1-TP4/overlay"
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

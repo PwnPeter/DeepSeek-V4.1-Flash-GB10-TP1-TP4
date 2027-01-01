@@ -1223,6 +1223,19 @@ def test_bench_pd_retention(tmpdir: str) -> None:
     assert i90_ok["injected_before_long_first_text"] is True
     assert i90_ok["short_answered_before_long"] is True
     assert i90_ok["short_ttft_ratio"] == 2.0 and i90_ok["long_ttft_ratio"] == 1.2
+    assert i90_ok["actual_offset_frac"] == 0.25 and i90_ok["send_drift_ms"] == 0
+    late = mk_rec("late", 11.7, [12.1, 12.15], prompt=128, comp=2, text="SHORT")
+    measured = pd_mod.compute_issue90_trial(0.25, solo_l, solo_s, paired_l, late)
+    assert measured["offset_frac"] == 0.25 and measured["actual_offset_frac"] == 0.85
+    assert measured["send_delay_ms"] == 1700 and measured["send_drift_ms"] == 1200
+    pd_mod.check_send_drift([measured], None)
+    pd_mod.check_send_drift([measured], 1200)
+    for drift in (-1200, 1200):
+        try:
+            pd_mod.check_send_drift([dict(measured, send_drift_ms=drift)], 1199)
+            raise AssertionError("accepted excessive injection drift")
+        except pd_mod.BenchmarkError as exc:
+            assert "drift" in str(exc)
     paired_s_after = mk_rec("ps2", 12.4, [12.6, 12.65], prompt=128, comp=2, text="SHORT")
     try:
         pd_mod.compute_issue90_trial(0.95, solo_l, solo_s, paired_l, paired_s_after)

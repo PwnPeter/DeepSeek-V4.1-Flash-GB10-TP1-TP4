@@ -16,7 +16,7 @@ void policy() {
                              "DS41_CED_W2_P24B_MIN_M",
                              "DS41_CED_W2_P24B_MAX_M"}) unsetenv(name);
     assert(env_p42d_fuse_shared());
-    assert(env_ced_w2_p24b_min_m() == 320 && env_ced_w2_p24b_max_m() == 2560);
+    assert(env_ced_w2_p24b_min_m() == 320 && env_ced_w2_p24b_max_m() == 1344);
     setenv("DS41_CED_P42D_FUSE_SHARED", "0", 1);
     assert(!env_p42d_fuse_shared());
     unsetenv("DS41_CED_P42D_FUSE_SHARED");
@@ -36,7 +36,19 @@ void policy() {
             env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m());
     };
     assert(!eligible(319, 1024) && eligible(320, 1024) && !eligible(320, 1024, 319));
+    assert(eligible(1344, 1024) && !eligible(1345, 1024) && !eligible(2056, 1024));
     assert(!eligible(509, 1280) && !eligible(382, 96) && !eligible(4096, 1024));
+    // Default max_m=1344 covers CED L29..L36 (M=1271..382 -> 8 layers x 5 bands = 40 bands),
+    // routing L20..L28 (M=2414..1398) to faster P24A M128.
+    int default_saved = 0;
+    for (int l = kNumEncoderLayers; l < kNumLayers; ++l) {
+        const int m = cyclic4_ced::ced_compute_tail(l);
+        const auto plan = prefill_p16b::plan_w2_direct_mr_bands(m, kHiddenSize, 12u << 20, 0, 0, 0, 4112-m);
+        const bool on = plan.valid && eligible(m, plan.band_cols);
+        assert(on == (m >= 320 && m <= 1344));
+        if (on) default_saved += plan.num_bands;
+    }
+    assert(default_saved == 40);
     setenv("DS41_CED_W2_P24B_MAX_M", "4096", 1);
     assert(eligible(4096, 1024) && !eligible(4097, 1024));
     int saved = 0;
@@ -52,6 +64,7 @@ void policy() {
         }
     }
     assert(saved == 85);
+    unsetenv("DS41_CED_W2_P24B_MAX_M");
     auto can_fuse = [](bool in_band, bool external, int k, uintptr_t act, uintptr_t sc) {
         return prefill_p24a::can_use_w2_p24a_fused_shared(true, env_p42d_fuse_shared(),
             true, in_band, external, 0, 382, 5120, k, 5120, k, act, sc, 32, 2);
@@ -97,10 +110,11 @@ void short_chunks() {
     }
     // At 510 the input window still fits L35, but its queries have changed owners.
     assert(ced_win_tail(35) >= 510 && !block_index_local(32, 510, [](int) { return true; }));
-    for (int m : {640, 641, 766, 767, 768, 769, 1000, 2000, 2559, 2560}) {
+    for (int m : {640, 641, 766, 767, 768, 769, 1000, 1344, 1345, 2000, 2559, 2560}) {
         auto p = prefill_p16b::plan_w2_direct_mr_bands(m, kHiddenSize, 12u << 20);
         assert(p.valid && p.num_bands == 5 && p.pad_zero_rows == 4 * p.q_rows - m);
-        assert(should_use_ced_w2_direct_mr_p24b(m, kHiddenSize, 576, p.band_cols, 2560));
+        assert(should_use_ced_w2_direct_mr_p24b(m, kHiddenSize, 576, p.band_cols, 2560) == (m <= kP24bDefaultMaxM));
+        assert(should_use_ced_w2_direct_mr_p24b(m, kHiddenSize, 576, p.band_cols, 2560, true, kLegacyMinM, 2560));
         auto matches = [&]() {
             for (int r = 0; r < 4; ++r) for (int t = 0; t < m; ++t) {
                 const auto d = prefill_p16b::w2_direct_mr_map_token(t, r, p.q_rows, p.band_cols,

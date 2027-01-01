@@ -2718,7 +2718,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
 
         // Called only after both AG completion events. CSR always sees
         // all real rows, even when the local B shard was computed early.
-        auto launch_unified_b_and_csr = [&](int a4_mt) {
+        // When hist_a_ready is true, d_csr_blk_a was already computed on stream_
+        // while COMM6 (B sp_moe_ag) was in flight, so only d_csr_blk_b is needed.
+        auto launch_unified_b_and_csr = [&](int a4_mt, bool hist_a_ready = false) {
             int32_t* d_csr_blk_a = reinterpret_cast<int32_t*>(d_moe_out_band_);
             int32_t* d_csr_blk_b = d_csr_blk_a ? d_csr_blk_a + kP16aCsrBlocks * kNumRoutedExperts : nullptr;
             const int n_pairs_a = Ma * kTopK;
@@ -2729,10 +2731,17 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     const int end = local_b.first + local_b.count;
                     shared_packed_b(end, Mb - end);
                 }
-                rt_moe_pack_csr_hist_ab_packed_kernel<<<kP16aCsrBlocks, 256, 0, stream_>>>(
-                    mbA.moe_ag_buf, n_pairs_a, mbB.moe_ag_buf, n_pairs_b,
-                    ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
-                    d_csr_blk_a, d_csr_blk_b);
+                if (hist_a_ready) {
+                    rt_moe_pack_csr_hist_one_packed_kernel<<<kP16aCsrBlocks, 256, 0, stream_>>>(
+                        mbB.moe_ag_buf, n_pairs_b,
+                        ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
+                        d_csr_blk_b);
+                } else {
+                    rt_moe_pack_csr_hist_ab_packed_kernel<<<kP16aCsrBlocks, 256, 0, stream_>>>(
+                        mbA.moe_ag_buf, n_pairs_a, mbB.moe_ag_buf, n_pairs_b,
+                        ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
+                        d_csr_blk_a, d_csr_blk_b);
+                }
                 auto scan = [&](auto split_tables, auto inter_w) {
                     const p24d::CsrWork96T<decltype(inter_w)::value> work{
                         scan_p24d ? static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_) : nullptr,
@@ -3177,6 +3186,16 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 // Split W2 keeps its fused B prefix. Only dual needs B in shared_out.
                 if (reuse.valid && !shared_w2_rows(Ma + local_b.first, local_b.count)) return false;
             }
+            // Half A's packed MoE AG is already complete; overlap Half A's CSR
+            // histogram into idle d_moe_out_band_ while COMM6 (B sp_moe_ag) is in flight.
+            const bool hist_a_ready = use_zero_unpack_L && (d_moe_out_band_ != nullptr);
+            if (hist_a_ready) {
+                ds41::pp_prof::ScopeGuard sg_ha(pp_prof, L, ds41::pp_prof::Stage::kUnpackShCsrB, stream_);
+                rt_moe_pack_csr_hist_one_packed_kernel<<<kP16aCsrBlocks, 256, 0, stream_>>>(
+                    mbA.moe_ag_buf, Ma * kTopK,
+                    ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
+                    reinterpret_cast<int32_t*>(d_moe_out_band_));
+            }
             {
                 ds41::pp_prof::ScopeGuard sg_wb(pp_prof, L, ds41::pp_prof::Stage::kWaitMoeAgB, stream_);
                 if (!check_cuda(cudaStreamWaitEvent(stream_, mbB.ev_comm, 0), "pp H16 wait B moe_ag", err_out)) return false;
@@ -3184,7 +3203,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             const int a4_mt = 128;
             {
             ds41::pp_prof::ScopeGuard sg_ub(pp_prof, L, ds41::pp_prof::Stage::kUnpackShCsrB, stream_);
-            launch_unified_b_and_csr(a4_mt);
+            launch_unified_b_and_csr(a4_mt, hist_a_ready);
             }
 
             // UNIFIED 16K W1W3 (1x cold MXFP4 weight read!)
@@ -4082,6 +4101,14 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     return false;
                 }
             }
+            const bool hist_a_ready = use_zero_unpack_L && (d_moe_out_band_ != nullptr);
+            if (hist_a_ready) {
+                ds41::pp_prof::ScopeGuard sg_ha(pp_prof, L, ds41::pp_prof::Stage::kUnpackShCsrB, stream_);
+                rt_moe_pack_csr_hist_one_packed_kernel<<<kP16aCsrBlocks, 256, 0, stream_>>>(
+                    mbA.moe_ag_buf, Ma * kTopK,
+                    ds41::prefill_p21b::kMoeAgRowBytes, ds41::prefill_p21b::kMoeAgEidsOffset,
+                    reinterpret_cast<int32_t*>(d_moe_out_band_));
+            }
             {
                 ds41::pp_prof::ScopeGuard sg_wb(pp_prof, L, ds41::pp_prof::Stage::kWaitMoeAgB, stream_);
                 if (!check_cuda(cudaStreamWaitEvent(stream_, mbB.ev_comm, 0), "pp M1 wait B moe_ag", err_out)) return false;
@@ -4092,7 +4119,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             const bool m1_use_discard = m1_p15q_ok && env_prefill_discard_l2() && (M >= 256);
             {
                 ds41::pp_prof::ScopeGuard sg_ub(pp_prof, L, ds41::pp_prof::Stage::kUnpackShCsrB, stream_);
-                launch_unified_b_and_csr(a4_mt);
+                launch_unified_b_and_csr(a4_mt, hist_a_ready);
             }
 
             {

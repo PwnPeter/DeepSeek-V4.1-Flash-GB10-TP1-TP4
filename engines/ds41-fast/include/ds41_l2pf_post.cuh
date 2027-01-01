@@ -56,8 +56,24 @@ __device__ __forceinline__ void wait_prefetch_warps_with_cursor(
     if (lane == 0u) cur->k[w] = k;
 }
 
+__device__ __forceinline__ uint32_t ld_global_nc_l1_noalloc_u32(const uint8_t* p) {
+    uint32_t r;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p) : "memory");
+#else
+    r = __ldg(reinterpret_cast<const uint32_t*>(p));
+#endif
+    return r;
+}
+
 // One CTA, 7 warps. Each warp issues one 4 KiB bulk hint per iteration, paced.
+// When `BOUNDED == true` (`DS41_L2PF_POST_BOUNDED=1`, opt-in), lane 0 performs a
+// non-allocating `ld.global.nc.L1::no_allocate.u32` read of its previous 4 KiB
+// chunk's tail word and threads a zero-valued volatile dependency into the next
+// bulk prefetch address, capping outstanding bus traffic to <= 1 chunk per warp
+// (28 KiB across 7 warps).
 // Internal linkage: the engine and the runtime TU both include this header.
+template <bool BOUNDED = false>
 static __global__ void l2pf_post_kernel(
     const __grid_constant__ PostSpans s, const PostCursor* __restrict__ cur, uint32_t budget_ns, uint32_t iter_ns
 ) {
@@ -66,6 +82,7 @@ static __global__ void l2pf_post_kernel(
     const uint64_t deadline = cur->arrival_ns + budget_ns;
     const uint32_t k0 = cur->k[w], total = pf_total_iters(s);
     const uint64_t t0 = __shfl_sync(0xFFFFFFFFu, post_now_ns(), 0);
+    const uint8_t* prev_tail = nullptr;
     for (uint32_t k = k0; k < total; ++k) {
         uint64_t t = __shfl_sync(0xFFFFFFFFu, post_now_ns(), 0);
         while (t < t0 + static_cast<uint64_t>(k - k0) * iter_ns) {
@@ -77,7 +94,18 @@ static __global__ void l2pf_post_kernel(
         const PfChunk c = pf_chunk(s, k, w);
         const uint32_t bytes = c.bytes & ~15u;  // 16-byte aligned base (post_spans_ok), multiple of 16
         if (bytes != 0u) {
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(s.ptr[c.span] + c.off), "r"(bytes) : "memory");
+            uint32_t dep_zero = 0u;
+            if constexpr (BOUNDED) {
+                if (prev_tail != nullptr) {
+                    const uint32_t ack = ld_global_nc_l1_noalloc_u32(prev_tail);
+                    asm volatile("and.b32 %0, %1, 0;" : "=r"(dep_zero) : "r"(ack) : "memory");
+                }
+            }
+            const uint8_t* base = s.ptr[c.span] + c.off;
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(base + dep_zero), "r"(bytes) : "memory");
+            if constexpr (BOUNDED) {
+                prev_tail = base + (bytes - 4u);
+            }
         }
     }
 }
@@ -88,8 +116,14 @@ inline bool post_spans_ok(const PostSpans& s) noexcept {
            pf_total_iters(s) > 0u;
 }
 
-inline void launch_l2pf_post(const PostSpans& s, const PostCursor* cur, uint32_t budget_ns, cudaStream_t stream) {
-    l2pf_post_kernel<<<1, kPfWarps * 32u, 0, stream>>>(s, cur, budget_ns, kPostIterNs);
+inline void launch_l2pf_post(const PostSpans& s, const PostCursor* cur, uint32_t budget_ns, cudaStream_t stream,
+                             int bounded_override = -1) {
+    const bool bounded = bounded_override >= 0 ? (bounded_override != 0) : (post_bounded_from_env() != 0);
+    if (bounded) {
+        l2pf_post_kernel<true><<<1, kPfWarps * 32u, 0, stream>>>(s, cur, budget_ns, kPostIterNs);
+    } else {
+        l2pf_post_kernel<false><<<1, kPfWarps * 32u, 0, stream>>>(s, cur, budget_ns, kPostIterNs);
+    }
 }
 
 } // namespace ds41::l2pf_windows

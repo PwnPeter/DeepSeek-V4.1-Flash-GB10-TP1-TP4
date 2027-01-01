@@ -53,7 +53,7 @@ inline constexpr bool kept(int32_t id) noexcept {
 enum class Mode : uint8_t { Off, On, Pick };
 inline constexpr int kBlockLog2 = 6;
 
-// On by default, but three nodes need "1": it was not measured there. Three and four nodes keep more copies of the rows.
+// On by default for W in {1, 2, 4}; opt-in on W == 3 to preserve 372 MiB/rank Engram/KV headroom on 3x 128 GiB GB10.
 inline constexpr Mode parse_mode(const char* v, int world_size) noexcept {
     if (world_size < 1 || world_size > 4) return Mode::Off;
     if (v == nullptr || v[0] == '\0') return world_size == 3 ? Mode::Off : Mode::On;

@@ -864,6 +864,44 @@ inline bool defer_decode(const Config& cfg, const CostModel& cost, int next_laye
     return defer_decode(cost, next_layer, k, slack_ms);
 }
 
+// Bounded burst prefill drain (rank 0 only, 0-ULP, zero new env flags):
+// Unified pass budget shared across the `pf_groups` loop AND post-prefill decode deferral.
+// When >= kBurstMinWaiting (4) non-ultralong requests are simultaneously waiting for prefill
+// (e.g. a 64-agent arrival burst), at most kBurstMaxPasses (3) consecutive prefill forward passes
+// may run before any live/resident decoder is guaranteed a decode step.
+// Never fires on C=1 or trickle arrivals (< 4 waiting), mid-chunk suspended slices, held prefills,
+// ultralong (>256K) chunks/debt, non-TP4 topologies, or when DS41_PACKED_SHORT_PREFILL=0.
+inline constexpr int kBurstMinWaiting = 4;
+inline constexpr int kBurstMaxPasses  = 3;
+
+inline constexpr bool should_yield_cold_group_for_decode(
+    bool has_live_decoders,
+    bool burst_active,
+    int  cumulative_burst_passes
+) noexcept {
+    if (!has_live_decoders) return false;
+    if (!burst_active) return true;
+    return cumulative_burst_passes >= kBurstMaxPasses;
+}
+
+inline constexpr bool should_defer_decode_for_burst(
+    bool burst_enabled,
+    bool suspended,
+    bool hold_prefill,
+    bool next_is_ultralong,
+    int  pending_ul_decode,
+    int  ran_prefill_passes,
+    int  waiting_non_ul_prefills,
+    int  cumulative_burst_passes
+) noexcept {
+    if (!burst_enabled || suspended || hold_prefill || next_is_ultralong || pending_ul_decode > 0 ||
+        ran_prefill_passes <= 0) {
+        return false;
+    }
+    return waiting_non_ul_prefills >= kBurstMinWaiting &&
+           cumulative_burst_passes < kBurstMaxPasses;
+}
+
 // One suspendable call on a private stack. Caller and body always run on the same OS thread (the
 // engine driver), so thread-local CUDA and C++ runtime state is shared as in a plain call.
 #if defined(__APPLE__)

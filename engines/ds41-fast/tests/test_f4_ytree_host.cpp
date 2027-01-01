@@ -4,6 +4,7 @@
 #include "ds41_fork_wire.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_kv_layout.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_ytree_cont.hpp"
 
 #include <cassert>
@@ -17,7 +18,7 @@ using ctrl::WireForkCmd;
 
 static_assert(ctrl::kMaxWireForkBranches == 4 && kv_layout::kMaxForkBranches == 4);
 static_assert(c1::TreeBudget::max_forks == 4 && gumbel_top8::kC1TreeMaxForksCap == 4);
-static_assert(sizeof(WireForkCmd) == 112 && offsetof(WireForkCmd, cont_tok) == 100);
+static_assert(sizeof(WireForkCmd) == 160 && offsetof(WireForkCmd, cont_tok) == 100);
 static_assert(sizeof(p17g::DecodeMetaForkPod) == 64 && offsetof(p17g::DecodeMetaForkPod, j_star) == 28);
 
 void wire(int n) {
@@ -47,7 +48,7 @@ void wire(int n) {
     Trailer t;
     int32_t item = 987;
     assert(t.stage(&item, 1, &cmd));
-    uint8_t bytes[120]{};
+    uint8_t bytes[168]{};
     assert(t.inline_payload_bytes() == sizeof(bytes));
     assert(t.write_inline_trailer(bytes) == sizeof(bytes));
     for (size_t size : {sizeof(bytes)-1, sizeof(bytes)}) {
@@ -64,7 +65,7 @@ void wire(int n) {
     }
     // Regression: reject unknown trailer flag bits fail-closed.
     {
-        uint8_t bad_bytes[120];
+        uint8_t bad_bytes[168];
         std::memcpy(bad_bytes, bytes, sizeof(bad_bytes));
         bad_bytes[2] |= 0x02u; // InlineTruncateWireHdr::flags high bit
         ctrl::SliceByteReader bad_reader(bad_bytes, sizeof(bad_bytes));
@@ -78,7 +79,10 @@ void wire(int n) {
 void planning() {
     using namespace gumbel_top8;
     unsetenv("DS41_C1_TREE_MAX_FORKS");
-    assert(env_c1_tree_max_forks() == 1 && env_c1_tree_max_forks(false) == 1);
+    assert(env_c1_tree_max_forks() == 2 && env_c1_tree_max_forks(false) == 2);
+    assert(env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 3) == 2 &&
+           env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 2) == 1 &&
+           env_c1_tree_max_forks(true, kC1TreeMaxForksCap, 1) == 1);
     setenv("DS41_C1_TREE_GLOBAL_TPS", "100", 1);
     setenv("DS41_YTREE_FORK_ROW_MS", "1.20", 1);
     setenv("DS41_YTREE_FORK_CONT_OVERHEAD_MS", ".08", 1);
@@ -122,27 +126,39 @@ void planning() {
     cache.root = 12;
     cache.count = 2;
     cache.rows[0].primary_id = 17;
+    cache.rows[0].p_top1 = .82f;
+    cache.rows[0].conf = .88f;
     cache.rows[1].primary_id = 23;
     cache.rows[1].p_top1 = .75f;
+    cache.rows[1].conf = .79f;
     int32_t tokens[2]{};
     double probs[2]{};
+    float confs[2]{};
     assert(!cache.get(1, 12, 1, tokens, probs) && !cache.get(0, 13, 1, tokens, probs));
-    assert(!cache.get(0, 12, 3, tokens, probs) && cache.get(0, 12, 2, tokens, probs));
-    assert(tokens[0] == 17 && tokens[1] == 23 && probs[1] == .75);
+    assert(!cache.get(0, 12, 3, tokens, probs) && cache.get(0, 12, 2, tokens, probs, confs));
+    assert(tokens[0] == 17 && tokens[1] == 23 && probs[1] == .75 &&
+           confs[0] == .88f && confs[1] == .79f);
 
-    // Greedy B=1 (T <= 0 or non-finite) must suppress in-graph Y-tree paired continuation;
-    // sampled B=1 (finite T > 0) keeps it enabled, and DsparkFullGraphKey::p17f_fast bit 2
-    // cleanly distinguishes the two graph variants.
-    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(0.0f));
-    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-0.0f));
-    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-1.0f));
-    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(std::numeric_limits<float>::quiet_NaN()));
-    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(std::numeric_limits<float>::infinity()));
-    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-std::numeric_limits<float>::infinity()));
-    assert(ytree_p28a::ingraph_ycont_needed_for_temp(1e-6f));
-    assert(ytree_p28a::ingraph_ycont_needed_for_temp(0.6f));
-    assert(ytree_p28a::ingraph_ycont_needed_for_temp(1.0f));
-    assert(ytree_p28a::ingraph_ycont_needed_for_temp(2.0f));
+    // Sampled B=1 (finite T > 0) always enables in-graph Y-tree paired continuation.
+    // Greedy B=1 (T == 0) enables it only on W <= 2 (tp_feature_policy(W).greedy_ingraph_ycont),
+    // keeping W=3/W=4 on the exact baseline greedy path; negative/non-finite T always suppresses it.
+    assert(tp::tp_feature_policy(1).greedy_ingraph_ycont);
+    assert(tp::tp_feature_policy(2).greedy_ingraph_ycont);
+    assert(!tp::tp_feature_policy(3).greedy_ingraph_ycont);
+    assert(!tp::tp_feature_policy(4).greedy_ingraph_ycont);
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(0.0f, true));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(-0.0f, true));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(0.0f, false));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-0.0f, false));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-1.0f, true));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-1.0f, false));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(std::numeric_limits<float>::quiet_NaN(), true));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(std::numeric_limits<float>::infinity(), true));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-std::numeric_limits<float>::infinity(), true));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(1e-6f, false));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(0.6f, false));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(1.0f, false));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(2.0f, true));
 
     for (uint8_t base_mode : {uint8_t{1u}, uint8_t{2u}}) {
         runtime::DsparkFullGraphKey greedy_key{};

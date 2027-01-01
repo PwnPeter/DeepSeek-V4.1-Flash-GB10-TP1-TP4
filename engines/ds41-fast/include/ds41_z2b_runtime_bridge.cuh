@@ -13,7 +13,7 @@
 //   Only matrices and batch ranges that are BOTH 0-ULP bit-exact (0 / N diffs)
 //   AND strictly faster than existing fused kernels are encoded and
 //   dispatched via Z2B-MXFP8:
-//     1. `wo_b`      [5120 x 2048] (40L, FP32 out, M = 1..48):
+//     1. `wo_b`      [5120 x 2048] (40L, FP32 out, M = 1..64):
 //          Saves -6.5..-9.7 us/L = -0.26..-0.39 ms/40L (with Wormhole wave sink).
 //     2. `wq_b`      [8192 x 1280] (40L, BF16 + fused Tail-64 RoPE, M = 1..48):
 //          `DS41_Z2B_ALL_DENSE=1` TIDE M_TILE=8/16 shared-smA Z2B:
@@ -22,11 +22,11 @@
 //          `DS41_Z2B_ALL_DENSE=1` 256-CTA atomic last-CTA quant Z2B
 //          (eliminates 64-CTA 1.33-wave tail!):
 //          Saves -3.3..-4.6 us/L = -0.13..-0.18 ms/40L (0 bit diffs!).
-//     4. `shared_w2` [5120 x 576]  (40L, FP32 out, M = 1..48):
+//     4. `shared_w2` [5120 x 576]  (40L, FP32 out, M = 1..64):
 //          `DS41_Z2B_ALL_DENSE=1` ODD_P TIDE M_TILE=8/16 Z2B (M=1..16)
-//          + wide_allwarp (M=17..48), with devflag & Wormhole wave sync:
+//          + wide_allwarp (M=17..64), with devflag & Wormhole wave sync:
 //          Saves -1.2..-2.0 us/L = -0.05..-0.08 ms/40L (0 bit diffs!).
-//     5. `idx_wq_b`  [4096 x 1280] (8L, BF16 + fused Tail-64 RoPE, M = 1..48):
+//     5. `idx_wq_b`  [4096 x 1280] (8L, BF16 + fused Tail-64 RoPE, M = 1..64):
 //          `DS41_Z2B_ALL_DENSE=1` + RIDES co-scheduled `idx_weights_proj`
 //          (128+32 = 160 CTAs in 1 PDL grid):
 //          Saves -11.77 us/L (-38.3%) = -0.094 ms/8L (0 bit diffs!).
@@ -157,7 +157,8 @@ struct Z2bRuntimeConfig {
 };
 
 // Empirically verified GB10 sm_121a 0-ULP decode dispatch policy.
-inline constexpr uint32_t kZ2bWoaMaxM = 48u; // 256-CTA weight-stationary Z2B wo_a extended to M <= 48
+inline constexpr uint32_t kZ2bWoaMaxM  = 48u; // 256-CTA weight-stationary Z2B wo_a extended to M <= 48
+inline constexpr uint32_t kZ2bWideMaxM = 64u; // T_M=4 (M=49..64) wide_allwarp Z2B for resident wo_b, shared_w2, idx_wq_b
 
 inline constexpr bool projection_enabled(Z2bMatrixKind kind, bool all_dense, bool selective) noexcept {
     return (kind != Z2bMatrixKind::WqB && kind != Z2bMatrixKind::WoA) || (all_dense && !selective);
@@ -179,13 +180,13 @@ inline bool should_dispatch_decode(
     if (!should_compress_for_gb10_decode(N, K)) return false;
     switch (kind) {
         case Z2bMatrixKind::WoB:
-            return (M >= 1u) && (M <= 48u);
+            return (M >= 1u) && (M <= kZ2bWideMaxM);
         case Z2bMatrixKind::WqB:
             return ((K & 127u) == 0u) && (M >= 1u) && (M <= 48u);
         case Z2bMatrixKind::SharedW2:
-            return all_dense ? ((M >= 1u) && (M <= 48u)) : ((M >= 17u) && (M <= 48u));
+            return all_dense ? ((M >= 1u) && (M <= kZ2bWideMaxM)) : ((M >= 17u) && (M <= kZ2bWideMaxM));
         case Z2bMatrixKind::IdxWqB:
-            return all_dense ? ((M >= 1u) && (M <= 48u)) : ((M >= 33u) && (M <= 48u));
+            return all_dense ? ((M >= 1u) && (M <= kZ2bWideMaxM)) : ((M >= 33u) && (M <= kZ2bWideMaxM));
         case Z2bMatrixKind::WoA:
             return false;
     }
@@ -405,11 +406,13 @@ struct RuntimeBridge {
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 1, 0, 2, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 2, 0, 2, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 3, 0, 2, false>);
+        ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 2, 4, 0, 2, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 1, 1, 2, true>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 1, 1, 2, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 2, 1, 2, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 3, 1, 2, false>);
-        // shared_w2: M=1..16 ODD_P TIDE smA + M=17..48 wide_allwarp
+        ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 2, 4, 1, 2, false>);
+        // shared_w2: M=1..16 ODD_P TIDE smA + M=17..64 wide_allwarp
         ptx::prefer_max_shared(z2b_mxfp8_decode_tide_sma_kernel<false, 4,  8, 224u, 6, true, 0, 512, true>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_tide_sma_kernel<false, 4,  8, 224u, 6, true, 0, 512, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_tide_sma_kernel<false, 4, 16, 224u, 4, true, 0, 512, true>);
@@ -418,9 +421,11 @@ struct RuntimeBridge {
         ptx::prefer_max_shared(z2b_mxfp8_decode_tide_sma_kernel<false, 4, 16, 320u, 4, true, 0, 512, true>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 2, 0, 1, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 3, 0, 1, false>);
+        ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 2, 4, 0, 1, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 2, 1, 1, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 3, 1, 1, false>);
-        // wq_b (HEAD_DIM=512) & idx_wq_b (HEAD_DIM=128): M=1..16 TIDE smA + M=17..48 wide_allwarp+RoPE
+        ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 2, 4, 1, 1, false>);
+        // wq_b (HEAD_DIM=512, M<=48) & idx_wq_b (HEAD_DIM=128, M<=64): M=1..16 TIDE smA + wide_allwarp+RoPE
         ptx::prefer_max_shared(z2b_mxfp8_decode_tide_sma_kernel<true, 4,  8, 256u, 6, false, 1, 512, true>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_tide_sma_kernel<true, 4,  8, 448u, 4, false, 1, 512, true>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_tide_sma_kernel<true, 4, 16, 256u, 4, false, 1, 512, true>);
@@ -431,6 +436,8 @@ struct RuntimeBridge {
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 2, 1, 2, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 3, 0, 2, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<true, 4, 3, 1, 2, false>);
+        ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<true, 2, 4, 0, 2, false>);
+        ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<true, 2, 4, 1, 2, false>);
         // wo_a: 256-CTA atomic Block-32 FP8 quant (M=1..16); M=17..48 reuses prewarmed wide_allwarp<true,4,2/3,0/1,2,false>!
         ptx::prefer_max_shared(z2b_mxfp8_decode_woa_atomic_quant_kernel< 8,  640u, 16, true>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_woa_atomic_quant_kernel< 8, 1280u, 12, true>);
@@ -868,7 +875,7 @@ struct RuntimeBridge {
             if (!weights.has_layer(L)) continue;
             const auto& lw = weights.layer(L);
 
-            // 1. wo_b: [H, o_groups_local * 1024] slice (M = 1..48)
+            // 1. wo_b: [H, o_groups_local * 1024] slice (M = 1..64)
             if (lw.wo_b.valid() && lw.wo_b.rows == H && shard.has_wo_b(lw.wo_b.cols)) {
                 InitSource s{};
                 s.layer_id = L;
@@ -922,7 +929,7 @@ struct RuntimeBridge {
                 }
             }
 
-            // 4. shared_w2: [H, I_shared] (M = 1..48 with ALL_DENSE; skip on ranks 1..3 if replicated!)
+            // 4. shared_w2: [H, I_shared] (M = 1..64 with ALL_DENSE; skip on ranks 1..3 if replicated!)
             const bool run_shared = (!lw.shared_replicated) || (R == 0);
             if (run_shared && lw.shared_w2.valid() && lw.shared_w2.rows == H &&
                 lw.shared_w1.valid() && lw.shared_w2.cols == lw.shared_w1.rows) {
@@ -939,7 +946,7 @@ struct RuntimeBridge {
                 sources.push_back(s);
             }
 
-            // 5. idx_wq_b: [4096, 1280] on the 8 index source layers (M = 1..48 with ALL_DENSE)
+            // 5. idx_wq_b: [4096, 1280] on the 8 index source layers (M = 1..64 with ALL_DENSE)
             if (is_idx_layer(L) && lw.idx_wq_b.valid() &&
                 lw.idx_wq_b.rows == idx_out_dim && lw.idx_wq_b.cols == q_lora_rank) {
                 InitSource s{};
@@ -1505,8 +1512,8 @@ struct RuntimeBridge {
     ) const noexcept {
         if (!active_ || layer_id < 0 || static_cast<size_t>(layer_id) >= layers_.size()) return false;
         if (M <= 0 || N <= 0 || K <= 0) return false;
-        // Unfused idx_wq_b path (M = 33..48 fallback)
-        if (M < 33 || M > 48) return false;
+        // Unfused idx_wq_b path (M = 33..64 fallback)
+        if (M < 33 || M > static_cast<int>(kZ2bWideMaxM)) return false;
         if (!should_dispatch_decode(Z2bMatrixKind::IdxWqB,
                                     static_cast<uint32_t>(M),
                                     static_cast<uint32_t>(N),

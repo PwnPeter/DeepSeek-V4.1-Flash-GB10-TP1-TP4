@@ -375,6 +375,48 @@ __global__ void rt_kv_fork_copy_kernel(
     }
 }
 
+// Stream-ordered by-value arm of speculative even-position recording for one slot
+// (eliminates pageable stack H2D + separate cudaMemsetAsync on C=1 & Y-tree fork steps).
+__global__ void rt_kv_arm_spec_even_kernel(
+    int32_t* __restrict__ slot_snap_base,
+    int32_t* __restrict__ spec_even_pos,
+    int slot_id,
+    int32_t base_pos
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        slot_snap_base[slot_id] = base_pos;
+    }
+    const size_t base = static_cast<size_t>(slot_id) * 3u * static_cast<size_t>(kMaxSpecEvenSlots);
+    for (int i = tid; i < 3 * kMaxSpecEvenSlots; i += static_cast<int>(blockDim.x)) {
+        spec_even_pos[base + static_cast<size_t>(i)] = -1;
+    }
+}
+
+// Single-launch vectorized commit of both slot taps and last hidden state from batch buffers
+// (replaces 2 separate small D2D cudaMemcpyAsync calls on every speculative commit).
+__global__ void rt_commit_slot_tap_and_hidden_kernel(
+    uint4* __restrict__ dst_taps_v4,
+    const uint4* __restrict__ src_taps_v4,
+    size_t tap_vec4,
+    uint4* __restrict__ dst_hidden_v4,
+    const uint4* __restrict__ src_hidden_v4,
+    size_t hidden_vec4
+) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    const size_t total = tap_vec4 + hidden_vec4;
+    for (size_t i = tid; i < total; i += stride) {
+        if (i < tap_vec4) {
+            dst_taps_v4[i] = src_taps_v4[i];
+        } else {
+            const size_t h = i - tap_vec4;
+            dst_hidden_v4[h] = src_hidden_v4[h];
+        }
+    }
+}
+
 // Restore SWA ring slots `(new_len + j) & 127` for rejected positions `[new_len .. new_len + restore_cnt - 1]`
 __global__ void rt_kv_win_ring_restore_kernel(
     const __nv_bfloat16* __restrict__ snap_ring, // [max_slots, num_layers, kMaxSpecSnapRing, 512]

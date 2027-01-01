@@ -615,6 +615,9 @@ private:
     FirstRdmaCqFaultLatch first_cq_fault_{};
     int local_rank_ = -1;
     int peer_rank_  = -1;
+    bool tx_mlocked_ = false;
+    bool rx_mlocked_ = false;
+    size_t rx_total_bytes_ = 0;
     bool direct_slab_ready_ = false;
     uint64_t local_slab_checksum_ = 0;
 };

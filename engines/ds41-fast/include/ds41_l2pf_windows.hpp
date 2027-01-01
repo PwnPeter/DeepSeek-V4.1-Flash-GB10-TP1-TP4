@@ -43,7 +43,7 @@
 // `skip_ring_l2pf_for_deferred_mhc` now keeps the prefetch armed there.
 //
 // `DS41_L2PF_W1_WQB_TAIL` (default 1) gives the MoE AllReduce wait more to prefetch at
-// 4..8 decode rows. wq_a + wkv take about 10 us of an 18-25 us wait; after that DRAM idles.
+// 4..16 decode rows. wq_a + wkv take about 10 us of an 18-25 us wait; after that DRAM idles.
 //
 //   any layer   wq_a, wkv, then the last 6 MiB of this rank's wq_b slice (10 MiB). W2 starts at
 //               the head of the same slice, so the two meet only if W2 reads more than 4 MiB.
@@ -86,11 +86,11 @@ enum Bits : unsigned {
     kAll           = 31u,
 };
 
-// Same caps as the existing ring-wait prefetch (M <= 42) and the P38A split
-// (M <= 8). C1 verify runs at M = 1..8.
+// Same caps as the existing ring-wait prefetch (M <= 42) and QKV AllGather
+// prefetch (M <= 16). Meets kW1PostMinM = 17 with zero gap or overlap.
 inline constexpr int    kAgWqbMaxM     = 16;
 inline constexpr int    kAttnArMaxM    = 42;
-inline constexpr int    kW1QkvMaxM     = 8;
+inline constexpr int    kW1QkvMaxM     = 16;
 inline constexpr int    kW1PostMinM    = 17;
 inline constexpr int    kW1PostMaxM    = 32;
 // From the arrival, absolute. GB10, us per layer over 12 (M, wait) cells x 2 runs: 16 us +0.5,
@@ -176,10 +176,11 @@ inline Span wq_b_shard_span(const uint8_t* weight, int rows_total, int cols, int
 }
 
 // ---- DS41_L2PF_W1_WQB_TAIL ----
-inline constexpr int    kW1TailMinM   = 4; // below, wq_a + wkv alone outlast the wait of four ranks
-inline constexpr int    kW1TailMaxM   = kW1QkvMaxM;
-inline constexpr size_t kW1TailBytes  = 6u * 1024u * 1024u; // beat 4 MiB at 5 and 6 rows on one GB10
-inline constexpr size_t kHeadHintBytes = 5u * 1000u * 1000u;
+inline constexpr int    kW1TailMinM     = 4; // below, wq_a + wkv alone outlast the wait of four ranks
+inline constexpr int    kW1TailMinMMax  = 8; // DS41_L2PF_W1_TAIL_MIN_M upper bound (single digit 1..8)
+inline constexpr int    kW1TailMaxM     = kW1QkvMaxM;
+inline constexpr size_t kW1TailBytes    = 6u * 1024u * 1024u; // beat 4 MiB at 5 and 6 rows on one GB10
+inline constexpr size_t kHeadHintBytes  = 5u * 1000u * 1000u;
 
 inline bool w1_tail_enabled() noexcept {
     static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), true);
@@ -187,7 +188,7 @@ inline bool w1_tail_enabled() noexcept {
 }
 // DS41_L2PF_W1_TAIL_MIN_M: one digit, 1..8. Unset, empty or anything else is the default.
 inline constexpr bool w1_tail_min_m_recognised(const char* v) noexcept {
-    return v == nullptr || v[0] == '\0' || (v[0] >= '1' && v[0] <= '0' + kW1TailMaxM && v[1] == '\0');
+    return v == nullptr || v[0] == '\0' || (v[0] >= '1' && v[0] <= '0' + kW1TailMinMMax && v[1] == '\0');
 }
 inline constexpr int parse_w1_tail_min_m(const char* v) noexcept {
     return v != nullptr && v[0] != '\0' && w1_tail_min_m_recognised(v) ? v[0] - '0' : kW1TailMinM;
@@ -375,6 +376,48 @@ inline constexpr bool skip_ring_l2pf_for_deferred_mhc(bool skip_knob, bool mhc_b
                                                       bool ar_overlap_supported,
                                                       bool projection_on_side_stream) noexcept {
     return skip_knob && mhc_behind_ar && ar_overlap_supported && !projection_on_side_stream;
+}
+
+// ---- DS41_L2PF_POST_BOUNDED ----
+// Default ON (1 = hardware bus-bounded backpressure, 0 = opt-out open-loop paced):
+// clean-room inspired by MiaAI-Lab v1.7.1 PR #375 (Apache-2.0). When enabled,
+// each warp's lane 0 issues a non-allocating `ld.global.nc.L1::no_allocate.u32`
+// read on the tail 4 bytes of its previous 4 KiB chunk before launching the next
+// `cp.async.bulk.prefetch.L2.global`, bounding outstanding bus traffic to at most
+// 1 chunk per warp (28 KiB across 7 warps) so DRAM queueing cannot pile up behind
+// demand kernels or RoCE DMA. Read-only immutable weights: 0-ULP bit-identical.
+inline constexpr int parse_post_bounded(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return 1;
+    if (v[0] == '0' && v[1] == '\0') return 0;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') &&
+        (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return 0;
+    if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
+        (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
+        (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return 0;
+    if (v[0] == '1' && v[1] == '\0') return 1;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return 1;
+    if ((v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
+        (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E') && v[4] == '\0') return 1;
+    return 1;
+}
+
+inline constexpr bool post_bounded_recognised(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return true;
+    if ((v[0] == '0' || v[0] == '1') && v[1] == '\0') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return true;
+    if ((v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
+        (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E') && v[4] == '\0') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F') &&
+        (v[2] == 'f' || v[2] == 'F') && v[3] == '\0') return true;
+    if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
+        (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
+        (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return true;
+    return false;
+}
+
+inline int post_bounded_from_env() noexcept {
+    static const int mode = parse_post_bounded(std::getenv("DS41_L2PF_POST_BOUNDED"));
+    return mode;
 }
 
 } // namespace ds41::l2pf_windows

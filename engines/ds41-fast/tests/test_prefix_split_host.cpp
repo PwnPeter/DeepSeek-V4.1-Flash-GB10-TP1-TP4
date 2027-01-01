@@ -57,8 +57,12 @@ static int32_t cut(const std::vector<int32_t>& a, const std::vector<int32_t>& b,
 
 static void test_switch() {
     unsetenv("DS41_PREFIX_SPLIT");
-    for (int w = 1; w <= 4; ++w) REQUIRE(!ps::enabled_from_env(w)); // default off
-    for (const char* v : {"", "0", "false", "2"}) {
+    for (int w = 1; w <= 2; ++w) REQUIRE(!ps::enabled_from_env(w)); // default off on W=1..2
+    REQUIRE(ps::enabled_from_env(3) && ps::enabled_from_env(4)); // default on on resident multi-rank (W=3,4)
+    setenv("DS41_PREFIX_SPLIT", "", 1);
+    for (int w = 1; w <= 2; ++w) REQUIRE(!ps::enabled_from_env(w));
+    REQUIRE(ps::enabled_from_env(3) && ps::enabled_from_env(4));
+    for (const char* v : {"0", "false", "2"}) {
         setenv("DS41_PREFIX_SPLIT", v, 1);
         for (int w = 1; w <= 4; ++w) REQUIRE(!ps::enabled_from_env(w));
     }
@@ -1260,6 +1264,8 @@ static void test_one_after_the_other() {
 // while workers observe only ordinary prompts and ordinary parked-slot adoptions.
 static void test_tp4_world4() {
     unsetenv("DS41_PREFIX_SPLIT");
+    REQUIRE(ps::enabled_from_env(4));
+    setenv("DS41_PREFIX_SPLIT", "0", 1);
     REQUIRE(!ps::enabled_from_env(4));
     setenv("DS41_PREFIX_SPLIT", "1", 1);
     REQUIRE(ps::enabled_from_env(4));

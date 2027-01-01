@@ -79,19 +79,31 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         return ok;
     };
 
+    // Segment boundaries break the previous layer's carry. Only the initial
+    // resident embedding lookup can supply a fresh L0 carry.
+    auto attn_carry = ds41::mhc_behind_ar::MhcLayerCarryState::none();
     if (run_embed_init) {
         topk_phys_resolved_src_ = -1;
         cqsp64_phys_resolved_src_ = -1;
         EmbedSource src{}; // forward_tokens staged the rows if embed.weight is offloaded
         if (!embed_source(d_token_ids_, M, src, err_out)) return false;
-        rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M), 256, 0, stream_>>>(
-            src.ids, src.data, src.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, src.rows,
-            d_comp_topk_n_, d_cand_count_);
+        const dim3 grid((kHiddenSize + 255) / 256, M);
+        if (d_first_mhc_ && seg_start == 0 && M <= 128 && !glp_active() &&
+            src.ids == d_token_ids_ && src.rows == kVocabSize) {
+            rt_embed_mhc_init_kernel<true><<<grid, 256, 0, stream_>>>(
+                src.ids, src.data, src.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, src.rows,
+                d_comp_topk_n_, d_cand_count_, d_first_mhc_, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
+            const auto& norm = weights_->layer(0).attn_norm;
+            rt_mhc_pre_mix_rmsnorm_kernel<<<M, 256, 0, stream_>>>(
+                d_h4_a_, d_pre_mix_a_, norm.data, norm.dtype, d_x_norm_, M, kHiddenSize,
+                kRmsNormEps, d_act_fp8_, d_act_scale_);
+            attn_carry = {true, true, true, 0};
+        } else {
+            rt_embed_mhc_init_kernel<<<grid, 256, 0, stream_>>>(
+                src.ids, src.data, src.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, src.rows,
+                d_comp_topk_n_, d_cand_count_);
+        }
     }
-
-    // Note: At L=0->1 and L=13->14, `is_engram_layer(L + 1)` is true so `next_lw` is ALWAYS
-    // nullptr and `attn_carry` is guaranteed `{false, false}` at every segment entry (L0, L1, L14)!
-    ds41::mhc_behind_ar::MhcLayerCarryState attn_carry = ds41::mhc_behind_ar::MhcLayerCarryState::none();
     // DS41_GLP_FUSED: set when Layer L-1 already applied its GLP fold and wrote Layer L's
     // Attention pre-mix/RMSNorm/MXFP8 input (always false when the flag is off or GLP inactive).
     bool glp_fused_prev = false;
@@ -349,7 +361,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                     rt_lm_head_reduce4_argmax_kernel<decltype(w)::value><<<blk_m, 32, 0, stream_>>>(
                         d_lm_arg_gather_, d_lm_arg_local_, M, arg_vocab);
                 });
-            } else if (did_local_argmax && d_lm_arg_local_ != nullptr && M <= kDecodeGraphMaxM) {
+            } else if (did_local_argmax && d_lm_arg_local_ != nullptr && M <= lm_arg_cap_) {
                 const int blk_m = (M + 31) / 32;
                 const uint32_t* const f_slot = fault_slot_arr();
                 const uint32_t* const f_pos  = fault_slot_pos_arr();
@@ -406,7 +418,7 @@ void Ds41Tp4Runtime::bind_lmhead_g16(Pass& p, int m0, int rows) const {
     p.seed_v     = d_cert_seed_v_;
     p.n_surv     = d_cert_n_surv_;
     p.sms        = sm_count_;
-    p.scan_warps = lmhead_g16_warps_;
+    p.scan_warps = ds41::lmhead_g16::lmhead_g16_scan_warps(rows, lmhead_g16_warps_);
     p.wire       = d_g16_thresholds_;
     p.gathered   = d_g16_thresholds_ + lmhead_g16_max_rows_;
     p.stream     = stream_;
@@ -612,7 +624,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         return false;
     }
     if (!tp2_finish_broken_pass(err_out)) return false;
-    const int ws_rows = ds41::tp2_ws::claim_rows(M, sp_prefill_eligible_for_rows(M),
+    const int ws_rows = ds41::tp2_ws::claim_rows(M, sp_prefill_eligible_for_rows(M, /*include_short_split=*/true),
                                                  prefill_slice_cuts_ != nullptr && *prefill_slice_cuts_ != 0u);
     if (!tp2_ws_claim(ws_rows, err_out)) return false;
     const Tp2WsPass ws_pass(*this, ws_rows);
@@ -774,10 +786,24 @@ bool Ds41Tp4Runtime::forward_tokens(
     // Prompt scoring (ds41_engine_prompt_logprobs) has no LM head and no prompt length. Up to
     // kDecodeGraphMaxM rows nothing else tells it from a decode pass, but its rows are a prompt: they
     // run the prefill kernels at every row count, like a scored prompt of more rows.
-    const bool short_scoring =
-        skip_head && prompt_total_len == 0u && M <= kDecodeGraphMaxM && (M == 1 || contiguous_single_slot);
-    const bool is_prefill_for_win =
-        (prompt_total_len > 0u) || last_only_head || slice_tails_head || short_scoring || (M > kDecodeGraphMaxM);
+    const ds41::wide_decode::ForwardClass fwd_cls = ds41::wide_decode::classify_forward({
+        M,
+        kDecodeGraphMaxM,
+        cfg_.decode_max_m,
+        cfg_.max_active_reqs,
+        prompt_total_len,
+        skip_head,
+        last_only_head,
+        slice_tails_head,
+        vis_chunk_active_,
+        micro_forced_class,
+        contiguous_single_slot,
+        (out != nullptr && out->wide_decode),
+        (active_graph_max_m_ > kDecodeGraphMaxM),
+    });
+    const bool short_scoring = !wide_forward_in_progress_ && fwd_cls.short_scoring;
+    const bool wide_decode = !wide_forward_in_progress_ && fwd_cls.wide_decode;
+    const bool is_prefill_for_win = !wide_forward_in_progress_ && fwd_cls.is_prefill_for_win;
     // One kernel class for BINV=1 prefill, so a short prompt gets the same bits alone and in a batch:
     //   - up to 1,024 rows run the prefill kernels at every row count (`force_prefill_class`), for one
     //     slot or many. Decode-style kernels would switch with the row count of the batch;
@@ -791,12 +817,14 @@ bool Ds41Tp4Runtime::forward_tokens(
     // exception: the Engram store decides on SP by the row count alone, so a vision chunk from that
     // limit to 1,024 rows runs SP too, on the prefill kernels like a larger vision chunk.
     const bool binv_prefill = is_prefill_for_win && env_batch_invariant_exact() > 0;
-    const bool binv_batch_sized = binv_prefill && M <= ds41::kPrefillBatchMaxRows;
-    const bool class_chunk = binv_batch_sized && !d_init_streams4 && !vis_chunk_active_;
-    const bool vision_sp = binv_prefill && vis_chunk_active_ && sp_prefill_eligible_for_rows(M);
-    const bool force_prefill_class = micro_forced_class || ((class_chunk || vision_sp) && M <= 1024);
-    force_prefill_class_active_ = micro_forced_class || class_chunk;
-    if (!from_l20 && pre_think_ckpt_enabled_ && token_ids != nullptr) {
+    const bool binv_batch_sized =
+        (binv_prefill && (M <= ds41::kPrefillBatchMaxRows || (!contiguous_single_slot && M <= prefill_batch_max_tokens_))) ||
+        (wide_forward_in_progress_ && env_batch_invariant_exact() > 0 && M <= ds41::kPrefillBatchMaxRows);
+    const bool class_chunk = !wide_forward_in_progress_ && binv_batch_sized && !d_init_streams4 && !vis_chunk_active_;
+    const bool vision_sp = !wide_forward_in_progress_ && binv_prefill && vis_chunk_active_ && sp_prefill_eligible_for_rows(M);
+    const bool force_prefill_class = !wide_forward_in_progress_ && (micro_forced_class || ((class_chunk || vision_sp) && M <= 1024));
+    force_prefill_class_active_ = !wide_forward_in_progress_ && (micro_forced_class || class_chunk);
+    if (!from_l20 && !wide_forward_in_progress_ && pre_think_ckpt_enabled_ && token_ids != nullptr) {
         arm_pre_think_capture(slot_ids, token_ids, positions, M, prompt_total_len, out);
     }
     PrefillCublasLtBlockGuard cublaslt_block_guard(binv_batch_sized);
@@ -827,13 +855,39 @@ bool Ds41Tp4Runtime::forward_tokens(
     inline_win_p0_ = use_inline_win_prev ? positions[0] : -1;
     InlineWinPrevGuard inline_win_guard{this};
 
-    // Part 3: Pre-evaluate DecodeGraphGateInput so M <= kDecodeGraphMaxM decode steps
-    // can pack ALL small H2D metadata arrays (slot_ids, positions, token_ids, tap_slot_dst,
-    // comp_pair_even, comp_save_even, fork_meta, sample_seeds/pos/temps, batch_win_prev) into
-    // ONE single pinned->device `cudaMemcpyAsync` on fixed CUDA-Graph-invariant addresses!
+    // Active-128 extended graph eligibility (M = 193..512, opt-in DS41_ACTIVE128_GRAPH=1):
+    // require sorted contiguous slot runs with unit-step ascending positions, zero forks,
+    // zero resume redirects, TP4 non-offload, head on, no full-logit BV, and provisioned
+    // 512-row slab / L14 Engram / argmax / tap capacities.
+    bool extended_graph_ok = false;
+    if (!wide_forward_in_progress_ && fwd_cls.extended_graph_eligible &&
+        M > kDecodeGraphMaxM && M <= active_graph_max_m_ &&
+        !nvme_offload_active_ && share_part_ == nullptr && !use_inline_win_prev &&
+        do_head && !(out != nullptr && out->keep_full_logits) &&
+        !kv_pool_.has_active_fork() &&
+        (d_dec_meta_slab_ != nullptr) && (h_dec_meta_slab_ != nullptr) &&
+        (dec_meta_slab_cap_ >= M) && (engram_rows_l14_cap_ >= M) &&
+        (lm_arg_cap_ >= M) && (dspark_max_tap_rows_ >= M) &&
+        ds41::p17g::is_sorted_slot_runs_ascending(slot_ids, positions, M, cfg_.max_slots)) {
+        bool any_redirect = false;
+        for (int m = 0; m < M; ++m) {
+            if (m == 0 || slot_ids[m] != slot_ids[m - 1]) {
+                if (kv_pool_.resume_redirect_armed(slot_ids[m])) {
+                    any_redirect = true;
+                    break;
+                }
+            }
+        }
+        extended_graph_ok = !any_redirect;
+    }
+
+    // Part 3: Pre-evaluate DecodeGraphGateInput so M <= kDecodeGraphMaxM (or extended M <= 512)
+    // decode steps can pack ALL small H2D metadata arrays into ONE single pinned->device
+    // `cudaMemcpyAsync` on fixed CUDA-Graph-invariant addresses!
     DecodeGraphGateInput gin{};
-    gin.max_m = cfg_.decode_max_m;
-    gin.is_prefill            = (prompt_total_len > 0u) || last_only_head || slice_tails_head || short_scoring;
+    gin.max_m = extended_graph_ok ? active_graph_max_m_ : std::min(cfg_.decode_max_m, kDecodeGraphMaxM);
+    gin.allow_extended_graph = extended_graph_ok;
+    gin.is_prefill            = fwd_cls.is_prefill_graph_gate;
     struct ForwardPrefillScopeGuard {
         Ds41Tp4Runtime* rt;
         bool prev;
@@ -896,23 +950,34 @@ bool Ds41Tp4Runtime::forward_tokens(
     gin.keep_full_logits      = keep_full_logits_graph_ok;
     gin.skip_target_sample    = skip_target_sample_eff;
     gin.graph_disabled_fault  = decode_graphs_.is_disabled_by_error();
-    const bool want_prestage_decode = DecodeGraphGate::should_prestage_decode(gin);
+    const bool want_prestage_decode = !wide_forward_in_progress_ && DecodeGraphGate::should_prestage_decode(gin);
 
     // A part of a shared pass has its own buffers: a decode step between two of its layers writes the slab.
+    // Extended Active-128 graphs (M = 193..512) reinterpret the same 64B-aligned backing allocation as
+    // DecodeMetaSlab512 so small M <= 192 graphs pay zero extra prefix DMA bytes.
+    const bool use_slab_512 = extended_graph_ok && want_prestage_decode && (M > kDecodeGraphMaxM);
     const bool use_dec_meta_slab =
-        (M <= kDecodeGraphMaxM) && !use_inline_win_prev && share_part_ == nullptr &&
+        !wide_forward_in_progress_ &&
+        ((M <= kDecodeGraphMaxM) || use_slab_512) && !use_inline_win_prev && share_part_ == nullptr &&
         (d_dec_meta_slab_ != nullptr) && (h_dec_meta_slab_ != nullptr);
+    const int slab_max_m     = use_slab_512 ? kActiveGraphMaxM : kDecodeGraphMaxM;
+    const int slab_max_tiles = use_slab_512 ? kActiveGraphLctxMaxTiles : kLctxMaxTiles;
+    const bool use_env_snap = freeze_tc_decode_gemv() && decode_graph_env_.valid;
+    const bool lctx_opt_step = use_env_snap ? decode_graph_env_.longctx_opt : env_longctx_opt();
+    const bool lctx_shared_step = use_env_snap ? decode_graph_env_.longctx_shared_idx : env_longctx_shared_idx();
     // DS41_CSA2_SHARED_BIGM: the indexers of this step take their row groups from the slab.
     const int csa2_tiles = lctx_group_tiles(M, lctx_ws_max_m_);
     const bool csa2_grouped =
-        use_dec_meta_slab && csa2_shared_decode(cfg_.csa2_shared_bigm, gin.is_prefill, M) &&
-        env_longctx_opt() && env_longctx_shared_idx() &&
+        use_dec_meta_slab && csa2_shared_decode(cfg_.csa2_shared_bigm, gin.is_prefill, M, slab_max_m) &&
+        lctx_opt_step && lctx_shared_step &&
         (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr) &&
-        csa2_tiles > 0 && csa2_tiles <= kLctxMaxTiles;
+        csa2_tiles > 0 && csa2_tiles <= slab_max_tiles;
+    // DS41_IDX_SPLIT stays strictly limited to M = 9..64 (never widened into M > 192 graphs).
+    const bool try_idx_split = !use_slab_512 && idx_split_ready_ && csa2_grouped && want_prestage_decode;
     // DS41_TP2_COLD_SHIELD. Which kernels get the pointer depends on M and the configuration alone, so a captured graph
     // fits every step. A pass that must not be cut finds zero rows behind it.
     const bool may_cut_rows =
-        use_dec_meta_slab && cold_shield_cfg_.enabled && !gin.is_prefill && M > 1 &&
+        !use_slab_512 && use_dec_meta_slab && cold_shield_cfg_.enabled && !gin.is_prefill && M > 1 &&
         M <= ds41::cold_shield::kMaxPassRows && tp2_decode_split_eligible(M);
     const ds41::cold_shield::Rows shield =
         may_cut_rows && out && out->cold_shield.valid(M) ? out->cold_shield : ds41::cold_shield::Rows{};
@@ -931,7 +996,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         uint64_t* s_sample_pos     = nullptr;
         float*    s_sample_temps   = nullptr;
         int32_t*  s_batch_win_prev = nullptr;
-        DecodeMetaSlabScopeGuard(Ds41Tp4Runtime* r, bool enable, bool csa2_groups, bool may_cut) noexcept
+        DecodeMetaSlabScopeGuard(Ds41Tp4Runtime* r, bool enable, bool slab_512, bool csa2_groups, bool may_cut) noexcept
             : rt(r), active(enable) {
             if (active && rt && rt->d_dec_meta_slab_) {
                 s_slot_ids       = rt->d_slot_ids_;
@@ -945,21 +1010,27 @@ bool Ds41Tp4Runtime::forward_tokens(
                 s_sample_pos     = rt->d_sample_pos_;
                 s_sample_temps   = rt->d_sample_temps_;
                 s_batch_win_prev = rt->d_batch_win_prev_;
-                auto* slab = rt->d_dec_meta_slab_;
-                rt->d_slot_ids_       = slab->slot_ids;
-                rt->d_positions_      = slab->positions;
-                rt->d_token_ids_      = slab->token_ids;
-                rt->d_tap_slot_dst_   = slab->tap_slot_dst;
-                rt->d_comp_pair_even_ = slab->comp_pair_even;
-                rt->d_comp_save_even_ = slab->comp_save_even;
-                rt->d_fork_meta_      = reinterpret_cast<void*>(&slab->fork_meta);
-                rt->d_sample_seeds_   = slab->sample_seeds;
-                rt->d_sample_pos_     = slab->sample_pos;
-                rt->d_sample_temps_   = slab->sample_temps;
-                rt->d_batch_win_prev_ = slab->batch_win_prev;
-                rt->d_csa2_groups_    = csa2_groups ? slab->csa2_groups : nullptr;
-                rt->d_cold_shield_    = may_cut ? &slab->cold_shield : nullptr;
-                rt->d_run_key_        = &slab->run_key;
+                auto bind_slab = [&](auto* slab) noexcept {
+                    rt->d_slot_ids_       = slab->slot_ids;
+                    rt->d_positions_      = slab->positions;
+                    rt->d_token_ids_      = slab->token_ids;
+                    rt->d_tap_slot_dst_   = slab->tap_slot_dst;
+                    rt->d_comp_pair_even_ = slab->comp_pair_even;
+                    rt->d_comp_save_even_ = slab->comp_save_even;
+                    rt->d_fork_meta_      = reinterpret_cast<void*>(&slab->fork_meta);
+                    rt->d_sample_seeds_   = slab->sample_seeds;
+                    rt->d_sample_pos_     = slab->sample_pos;
+                    rt->d_sample_temps_   = slab->sample_temps;
+                    rt->d_batch_win_prev_ = slab->batch_win_prev;
+                    rt->d_csa2_groups_    = csa2_groups ? slab->csa2_groups : nullptr;
+                    rt->d_cold_shield_    = may_cut ? &slab->cold_shield : nullptr;
+                    rt->d_run_key_        = &slab->run_key;
+                };
+                if (slab_512) {
+                    bind_slab(rt->d_dec_meta_slab_512());
+                } else {
+                    bind_slab(rt->d_dec_meta_slab_);
+                }
             }
         }
         ~DecodeMetaSlabScopeGuard() noexcept { restore(); }
@@ -977,13 +1048,17 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_sample_temps_   = s_sample_temps;
                 rt->d_batch_win_prev_ = s_batch_win_prev;
                 rt->d_csa2_groups_    = nullptr;
+                if (rt->idx_split_.active) rt->idx_split_ = {};
                 rt->d_cold_shield_    = nullptr;
                 rt->d_run_key_        = nullptr;
                 active = false;
             }
         }
     };
-    DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, csa2_grouped, may_cut_rows};
+    DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, use_slab_512, csa2_grouped, may_cut_rows};
+    if (try_idx_split) {
+        idx_split_ = plan_idx_split(slot_ids, positions, M, weights_->world_size(), weights_->rank());
+    }
 
     // Ensure decode never inherits a persisting L2 reservation from a prior prefill,
     // pre-arm persisting L2 ONCE before the layer loop for qualifying prefill (never on decode,
@@ -1065,6 +1140,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                 !seed_dspark_window_from_taps_dev(d_batch_taps_, slot_ids, positions, M, err_out) ||
                 !check_cuda(cudaEventSynchronize(ev_auto_seed_out_), tag, err_out)) return false;
         } else if (!sync_decode_output_stream(tag, err_out)) return false;
+        // All prior stream_ KV page-table H2Ds (prepare_fork_slots / ensure_compressed_capacity)
+        // preceded ev_fwd_out_ / ev_auto_seed_out_ / sync_decode_output_stream and are now complete.
+        kv_pool_.note_stream_synced();
         if (nvme_offload_active_ && nvme_offload_is_faulted()) {
             if (comm_.ring_fault_host != nullptr) {
                 ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
@@ -1197,13 +1275,14 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
     auto fill_tap_dst = [&](int32_t* dst_tap) {
+        std::memset(dst_tap, 0xFF, meta_i32_bytes);
+        if (wide_forward_in_progress_) return; // Wide mode never writes slot_taps or slot_last_hidden during forward.
         int32_t slot_max_pos[ds41::kMaxSlots];
         int32_t slot_max_row[ds41::kMaxSlots];
         for (int s = 0; s < cfg_.max_slots; ++s) {
             slot_max_pos[s] = -1;
             slot_max_row[s] = -1;
         }
-        std::memset(dst_tap, 0xFF, meta_i32_bytes);
         for (int m = 0; m < M; ++m) {
             const int32_t s = slot_ids[m];
             if (positions[m] >= slot_max_pos[s]) {
@@ -1252,48 +1331,133 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
 
-    if (use_dec_meta_slab) {
-        auto* h_slab = h_dec_meta_slab_;
-        std::memcpy(h_slab->slot_ids, slot_ids, meta_i32_bytes);
-        std::memcpy(h_slab->positions, positions, meta_i32_bytes);
+    if (use_dec_meta_slab && use_slab_512) {
+        auto* h_slab512 = h_dec_meta_slab_512();
+        std::memcpy(h_slab512->slot_ids, slot_ids, meta_i32_bytes);
+        std::memcpy(h_slab512->positions, positions, meta_i32_bytes);
         if (token_ids) {
-            std::memcpy(h_slab->token_ids, token_ids, meta_i32_bytes);
+            std::memcpy(h_slab512->token_ids, token_ids, meta_i32_bytes);
         }
-        fill_tap_dst(h_slab->tap_slot_dst);
-        h_slab->cold_shield = shield;
-        h_slab->run_key = tp2_router_pred_.learn
-            ? tp2_run_key_.pass([&](int m) {
-                  const int f = kv_pool_.find_fork_index_by_dst(slot_ids[m]);
-                  return f >= 0 ? kv_pool_.fork_src_slot(f) : static_cast<int>(slot_ids[m]);
-              }, positions, M, gin.is_prefill) : 0ULL;
-        if (want_prestage_decode) {
-            fill_comp_pairs(h_slab->comp_pair_even, h_slab->comp_save_even);
-            if (do_head && !skip_target_sample_eff) {
-                for (int m = 0; m < M; ++m) {
-                    h_slab->sample_pos[m]   = static_cast<uint64_t>(positions[m]);
-                    h_slab->sample_seeds[m] = sample_params ? sample_params[m].seed : 0ULL;
-                    h_slab->sample_temps[m] = sample_params ? sample_params[m].temperature : 0.0f;
-                }
+        ds41::p17g::fill_sorted_runs_decode_meta(
+            h_slab512->batch_win_prev, h_slab512->tap_slot_dst,
+            h_slab512->comp_pair_even, h_slab512->comp_save_even,
+            slot_ids, positions, M, /*fill_comp_pairs=*/want_prestage_decode);
+        h_slab512->fork_meta.num_forks = 0;
+        h_slab512->cold_shield = ds41::cold_shield::Rows{};
+        h_slab512->run_key = 0ULL;
+        if (want_prestage_decode && do_head && !skip_target_sample_eff) {
+            for (int m = 0; m < M; ++m) {
+                h_slab512->sample_pos[m]   = static_cast<uint64_t>(positions[m]);
+                h_slab512->sample_seeds[m] = sample_params ? sample_params[m].seed : 0ULL;
+                h_slab512->sample_temps[m] = sample_params ? sample_params[m].temperature : 0.0f;
             }
-        }
-        if (kv_pool_.has_active_fork()) {
-            const int nf = std::min(kv_pool_.num_active_forks(), Ds41KvPool::kMaxForkBranches);
-            h_slab->fork_meta.num_forks = nf;
-            h_slab->fork_meta.src_slot  = kv_pool_.fork_src_slot(0);
-            h_slab->fork_meta.base_pos  = kv_pool_.fork_base_pos(0);
-            for (int f = 0; f < Ds41KvPool::kMaxForkBranches; ++f) {
-                h_slab->fork_meta.fork_slot[f] = (f < nf) ? kv_pool_.fork_dst_slot(f) : -1;
-                h_slab->fork_meta.j_star[f]    = (f < nf) ? kv_pool_.fork_j_star(f)   : -1;
-            }
-        } else {
-            h_slab->fork_meta.num_forks = 0;
         }
         if (csa2_grouped &&
-            pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles, positions) != csa2_tiles) {
-            if (err_out) *err_out = "CSA2 row groups do not match the indexer tiles";
+            pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab512->csa2_groups,
+                                   kActiveGraphLctxMaxTiles, 0, M, positions) != csa2_tiles) {
+            if (err_out) *err_out = "CSA2 row groups do not match the extended indexer tiles";
             return false;
         }
-        fill_win_prev_small(h_slab->batch_win_prev);
+        const size_t slab_copy_bytes =
+            ds41::p17g::decode_meta_slab_copy_bytes_t<ds41::p17g::DecodeMetaSlab512>(M, /*include_win_prev=*/true);
+        fwd_dma_guard.armed = true;
+        if (!check_cuda(cudaMemcpyAsync(d_dec_meta_slab_512(), h_slab512, slab_copy_bytes,
+                                        cudaMemcpyHostToDevice, stream_),
+                        "H2D decode_meta_slab_512", err_out)) {
+            return false;
+        }
+    } else if (use_dec_meta_slab) {
+        auto* h_slab = h_dec_meta_slab_;
+        const bool b1_fast_meta = ds41::p17g::is_b1_contiguous_decode_meta_eligible(
+            slot_ids, positions, M, kv_pool_.has_active_fork());
+        ds41::seam_overlap::B1ForkMetaPlan b1_fork_plan{};
+        if (!b1_fast_meta && kv_pool_.has_active_fork()) {
+            const int nf = std::min(kv_pool_.num_active_forks(), Ds41KvPool::kMaxForkBranches);
+            int32_t f_slots[Ds41KvPool::kMaxForkBranches]{-1, -1, -1, -1};
+            int32_t f_jstars[Ds41KvPool::kMaxForkBranches]{-1, -1, -1, -1};
+            for (int f = 0; f < nf; ++f) {
+                f_slots[f]  = kv_pool_.fork_dst_slot(f);
+                f_jstars[f] = kv_pool_.fork_j_star(f);
+            }
+            b1_fork_plan = ds41::seam_overlap::analyze_b1_fork_decode_meta(
+                slot_ids, positions, M, cfg_.max_slots,
+                true, nf, kv_pool_.fork_src_slot(0), kv_pool_.fork_base_pos(0),
+                f_slots, f_jstars, wide_forward_in_progress_, csa2_grouped, idx_split_.active);
+        }
+        if (b1_fast_meta) {
+            ds41::p17g::B1ContiguousMetaInput fast_in{};
+            fast_in.slot_id            = slot_ids[0];
+            fast_in.pos0               = positions[0];
+            fast_in.M                  = M;
+            fast_in.token_ids          = token_ids;
+            fast_in.fill_comp_pairs    = want_prestage_decode;
+            fast_in.fill_sample_params = do_head && !skip_target_sample_eff;
+            fast_in.cold_shield        = shield;
+            fast_in.run_key            = tp2_router_pred_.learn
+                ? tp2_run_key_.pass([s0 = static_cast<int>(slot_ids[0])](int) { return s0; },
+                                    positions, M, gin.is_prefill)
+                : 0ULL;
+            (void)ds41::p17g::build_b1_contiguous_decode_meta(h_slab, fast_in, sample_params);
+            if (csa2_grouped &&
+                pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles, positions) != csa2_tiles) {
+                if (err_out) *err_out = "CSA2 row groups do not match the indexer tiles";
+                return false;
+            }
+        } else if (b1_fork_plan.eligible) {
+            const uint64_t fork_run_key = tp2_router_pred_.learn
+                ? tp2_run_key_.pass([src = static_cast<int>(b1_fork_plan.src_slot)](int) { return src; },
+                                    positions, M, gin.is_prefill)
+                : 0ULL;
+            (void)ds41::seam_overlap::build_b1_fork_decode_meta(
+                h_slab, b1_fork_plan, slot_ids, positions, token_ids, M,
+                want_prestage_decode, do_head && !skip_target_sample_eff,
+                fork_run_key, shield, sample_params);
+        } else {
+            std::memcpy(h_slab->slot_ids, slot_ids, meta_i32_bytes);
+            std::memcpy(h_slab->positions, positions, meta_i32_bytes);
+            if (token_ids) {
+                std::memcpy(h_slab->token_ids, token_ids, meta_i32_bytes);
+            }
+            fill_tap_dst(h_slab->tap_slot_dst);
+            h_slab->cold_shield = shield;
+            h_slab->run_key = tp2_router_pred_.learn
+                ? tp2_run_key_.pass([&](int m) {
+                      const int f = kv_pool_.find_fork_index_by_dst(slot_ids[m]);
+                      return f >= 0 ? kv_pool_.fork_src_slot(f) : static_cast<int>(slot_ids[m]);
+                  }, positions, M, gin.is_prefill) : 0ULL;
+            if (want_prestage_decode) {
+                fill_comp_pairs(h_slab->comp_pair_even, h_slab->comp_save_even);
+                if (do_head && !skip_target_sample_eff) {
+                    for (int m = 0; m < M; ++m) {
+                        h_slab->sample_pos[m]   = static_cast<uint64_t>(positions[m]);
+                        h_slab->sample_seeds[m] = sample_params ? sample_params[m].seed : 0ULL;
+                        h_slab->sample_temps[m] = sample_params ? sample_params[m].temperature : 0.0f;
+                    }
+                }
+            }
+            if (kv_pool_.has_active_fork()) {
+                const int nf = std::min(kv_pool_.num_active_forks(), Ds41KvPool::kMaxForkBranches);
+                h_slab->fork_meta.num_forks = nf;
+                h_slab->fork_meta.src_slot  = kv_pool_.fork_src_slot(0);
+                h_slab->fork_meta.base_pos  = kv_pool_.fork_base_pos(0);
+                for (int f = 0; f < Ds41KvPool::kMaxForkBranches; ++f) {
+                    h_slab->fork_meta.fork_slot[f] = (f < nf) ? kv_pool_.fork_dst_slot(f) : -1;
+                    h_slab->fork_meta.j_star[f]    = (f < nf) ? kv_pool_.fork_j_star(f)   : -1;
+                }
+            } else {
+                h_slab->fork_meta.num_forks = 0;
+            }
+            if (idx_split_.active) idx_split_.stage(h_slab->positions);
+            if (csa2_grouped &&
+                pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles,
+                                       idx_split_.active ? idx_split_.bounds[idx_split_.rank] : 0,
+                                       idx_split_.active ? idx_split_.bounds[idx_split_.rank + 1] : M,
+                                       positions) != csa2_tiles) {
+                if (err_out) *err_out = "CSA2 row groups do not match the indexer tiles";
+                return false;
+            }
+            fill_win_prev_small(h_slab->batch_win_prev);
+        }
         const size_t slab_copy_bytes = ds41::p17g::decode_meta_slab_copy_bytes(M, /*include_win_prev=*/true);
         fwd_dma_guard.armed = true;
         if (!check_cuda(cudaMemcpyAsync(d_dec_meta_slab_, h_slab, slab_copy_bytes,
@@ -1408,12 +1572,13 @@ bool Ds41Tp4Runtime::forward_tokens(
     last_dspark_cont_ctx_.valid = false;
     // Classify batch for official 128-token DSpark SWA KV cache auto-seeding (shared with
     // engine's compute_forward_auto_seeded_start_row so rank 0, workers, and runtime stay
-    // in exact lockstep; suppresses cross-slot trailing-128 auto-seed when M > kSwaWindow).
+    // in exact lockstep; suppresses cross-slot trailing-128 auto-seed when M > kSwaWindow,
+    // and never auto-seeds during wide_forward_in_progress_).
     const int auto_seed_start_row = ds41::packed_sp::compute_auto_seed_start_row(
         has_dspark(), last_only_head, !do_head, prompt_total_len,
         slot_ids, positions, M, effective_dspark_win_kv(),
         kv_pool_.has_any_spec_snapshot(), kMaxSpecK, engine_owns_packed_dspark_seed);
-    const bool auto_seed_dspark_win = (auto_seed_start_row < M);
+    const bool auto_seed_dspark_win = !wide_forward_in_progress_ && (auto_seed_start_row < M);
 
     // =========================================================================
     // Single-Graph 40-Layer TP4 Decode Fast-Path (`DS41_CUDA_GRAPH=1`)
@@ -1451,8 +1616,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             //    Commit `slot_comp_len` only after every slot+source succeeds; roll back earlier allocations on OOM.
             static constexpr int kKvSrcLayers[4] = {2, 8, 14, 20};
             struct KvCapUndo { int slot; int src; int old_pages; int old_comp_len; int new_comp_len; };
-            std::vector<KvCapUndo> kv_undos;
-            kv_undos.reserve(static_cast<size_t>(M) * 4u);
+            ds41::seam_overlap::SmallStackBuf<KvCapUndo, 64u> kv_undos;
             for (int lid : kKvSrcLayers) {
                 if (lid < cfg_.start_layer || lid >= cfg_.end_layer || !weights_->has_layer(lid)) continue;
                 const int ratio = compress_ratio_for_layer(lid);
@@ -1466,9 +1630,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                         const int old_pages = kv_pool_.slot_page_count(slot, src_idx);
                         const int old_comp  = kv_pool_.slot_comp_len(slot, src_idx);
                         if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, stream_)) {
-                            for (auto it = kv_undos.rbegin(); it != kv_undos.rend(); ++it) {
-                                kv_pool_.rollback_compressed_capacity(it->slot, it->src, it->old_pages, it->old_comp_len, stream_);
-                            }
+                            kv_undos.for_each_reverse([&](const KvCapUndo& u) {
+                                kv_pool_.rollback_compressed_capacity(u.slot, u.src, u.old_pages, u.old_comp_len, stream_);
+                            });
                             if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
                             return false;
                         }
@@ -1478,11 +1642,11 @@ bool Ds41Tp4Runtime::forward_tokens(
                     }
                 }
             }
-            for (const auto& u : kv_undos) {
+            kv_undos.for_each([&](const KvCapUndo& u) {
                 if (u.new_comp_len > kv_pool_.slot_comp_len(u.slot, u.src)) {
                     kv_pool_.set_slot_comp_len(u.slot, u.src, u.new_comp_len);
                 }
-            }
+            });
 
             // 3. Upload per-step sampling params via pinned staging BEFORE Segment A / graph launch
             //    (already uploaded inside the single `decode_meta_slab` DMA when `use_dec_meta_slab == true`!)
@@ -1510,11 +1674,19 @@ bool Ds41Tp4Runtime::forward_tokens(
                 if (positions[m] < min_pos_batch) min_pos_batch = positions[m];
                 if (m > 0 && slot_ids[m] != slot_ids[0]) all_same_slot = false;
             }
-            const bool lctx_on = env_longctx_opt();
+            const bool lctx_on = lctx_opt_step;
             DecodeGraphKey gkey_base{};
             gkey_base.M                  = M;
-            const bool skip_idx = env_decode_short_idx_skip();
-            const bool invariant = env_batch_invariant_exact() > 0;
+            const bool skip_idx = use_env_snap ? decode_graph_env_.short_idx_skip : env_decode_short_idx_skip();
+            const bool invariant = effective_batch_invariant_exact() > 0;
+            const bool tc_dec_key = effective_tc_decode_gemv();
+            const bool l2pf_key = use_env_snap ? decode_graph_env_.l2pf : env_l2pf();
+            const bool dec_fused_key = use_env_snap ? decode_graph_env_.decode_fused : env_decode_fused();
+            const auto head_split_key = use_env_snap
+                ? decode_graph_env_.head_split_mode
+                : ds41::p17g::parse_head_split_env();
+            const bool lctx_shared_key = lctx_shared_step;
+            const bool lctx_prune_key  = use_env_snap ? decode_graph_env_.longctx_cert_prune : env_longctx_cert_prune();
             gkey_base.short_ctx = decode_graph_short_ctx(max_pos_batch, M, comm_.graph_fold_short, invariant,
                                                          lctx_on, kv_pool_.d_comp_kv_fp4_pool() != nullptr, skip_idx);
             if (comm_.graph_fold_short && max_pos_batch < 32 && !gkey_base.short_ctx) ++graph_folds_;
@@ -1524,10 +1696,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             gkey_base.do_head            = do_head ? 1u : 0u;
             gkey_base.engram_mask        = 0u;
             gkey_base.kernel_flags       = static_cast<uint8_t>(
-                (env_tc_decode_gemv() ? 1u : 0u) |
+                (tc_dec_key ? 1u : 0u) |
                 (wide_sh_enabled_ ? 2u : 0u) |
-                (env_l2pf() ? 4u : 0u) |
-                (env_decode_fused() ? 8u : 0u) |
+                (l2pf_key ? 4u : 0u) |
+                (dec_fused_key ? 8u : 0u) |
                 (lctx_on ? 16u : 0u) |
                 (invariant ? 32u : 0u) |
                 ((max_pos_batch >= 16384) ? 64u : 0u) |
@@ -1546,18 +1718,37 @@ bool Ds41Tp4Runtime::forward_tokens(
                 decode_short_idx_skip_mask(max_pos_batch, skip_idx) |
                 (use_pb_cert_stage1_graph ? 0x04u : 0x00u) |
                 (use_graph_ring_argmax ? 0x08u : 0x00u) |
-                (static_cast<uint8_t>(ds41::p17g::parse_head_split_env()) << 4) |
+                (static_cast<uint8_t>(head_split_key) << 4) |
                 (lmhead_pdl_enabled_ ? 0x40u : 0x00u) |
                 ((do_head && lm_head_path(M, keep_full_logits_graph_ok) == ds41::lmhead_g16::HeadPath::kG16) ? 0x80u : 0x00u));
-            gkey_base.longctx_flags = lctx_on ? (env_longctx_shared_idx() ? 1u : 0u) |
-                                                (env_longctx_cert_prune() ? 2u : 0u) : 0u;
+            gkey_base.longctx_flags = lctx_on ? (lctx_shared_key ? 1u : 0u) |
+                                                (lctx_prune_key ? 2u : 0u) : 0u;
             // Grouped tiles read the row layout from the slab: one graph per M for every split between slots.
             if (csa2_grouped) gkey_base.longctx_flags |= 4u;
-            // Ratio-2 kv_search::launch_back eligibility bit (0 while (max_pos_batch + 1) / 2 <= 16384, i.e. pos <= 32768).
-            if (lctx_on && !ds41::longctx::kv_search_back_fits(max_pos_batch, 2)) gkey_base.longctx_flags |= 8u;
+            // DS41_IDX_SPLIT: one AllGather per index layer; the cut itself comes from the slab (bit 3 = 0x08u).
+            if (idx_split_.active) gkey_base.longctx_flags |= IdxSplit::graph_bit;
+            // Ratio-2 kv_search::launch_back eligibility bit (bit 4 = 0x10u; 0 while (max_pos_batch + 1) / 2 <= 16384).
+            if (lctx_on && !ds41::longctx::kv_search_back_fits(max_pos_batch, 2)) gkey_base.longctx_flags |= 0x10u;
             const DecodeSlotLayout slot_layout =
                 decode_slot_layout(M, all_same_slot, lctx_on, csa2_grouped, gkey_base.short_idx_skip);
             gkey_base.all_same_slot      = slot_layout.one_slot;
+            {
+                const auto attn_tp_shard = ds41::tp::attn_shard(weights_->rank(), weights_->world_size());
+                const bool qkv192_gkey = m192_on(
+                    ds41::m192_fast::kQkv, M, /*force_prefill_kernels=*/false, /*sp_active=*/false);
+                const bool use_shard_qkv_gkey =
+                    d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
+                    ds41::sharded::should_shard_qkv(
+                        weights_->world_size(), M, kQLoraRank, kHeadDim,
+                        static_cast<bool>(comm_.allgather_bf16),
+                        comm_.ring_decode_ag_enabled, /*sp_active=*/false, qkv192_gkey);
+                gkey_base.qb_m_first =
+                    (use_shard_qkv_gkey && dec_fused_key && tc_dec_key &&
+                     ds41::runtime::use_sharded_qb_m_first(
+                         M, attn_tp_shard.heads * kHeadDim, kQLoraRank,
+                         /*sp_active=*/false, /*force_prefill_kernels=*/false, /*qtail_heads=*/0))
+                        ? 1u : 0u;
+            }
             gkey_base.mixed_slots        = slot_layout.mixed_slots;
             gkey_base.glp_active         = glp_active() ? 1u : 0u;
             gkey_base.router_guesses     = tp2_router_guesses_ ? 1u : 0u;
@@ -1589,118 +1780,130 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (!drain_tp2_pf_prestream(err_out)) return false;
             decode_graphs_.advance_capture_step();
             if (do_head) prepare_lm_head(M, keep_full_logits_graph_ok); // may allocate: not inside a capture
+            auto prearmed_bundle = (allow_graph_cache && !decode_graphs_.is_disabled_by_error())
+                ? decode_graphs_.prearm_step(gkey_base)
+                : DecodeGraphCache::PreArmedBundle{};
             auto exec_decode_segment = [&](uint8_t segment, uint8_t cur_engram_bits) -> bool {
-                const DecodeGraphKey skey = make_decode_graph_segment_key(gkey_base, segment, cur_engram_bits);
                 cudaGraphExec_t exec = nullptr;
                 bool launched_graph = false;
                 const uint32_t saved_seg_comm_seq = comm_seq_;
                 if (allow_graph_cache && !decode_graphs_.is_disabled_by_error()) {
-                    if (decode_graphs_.find(skey, exec)) {
-                        if (!check_cuda(cudaGraphLaunch(exec, stream_), "cudaGraphLaunch decode", err_out)) {
+                    if (decode_graphs_.find_prearmed(prearmed_bundle, segment, cur_engram_bits, exec)) {
+                        if (!check_cuda(cudaGraphLaunch(exec, stream_), "cudaGraphLaunch decode prearmed", err_out)) {
                             return false;
                         }
                         launched_graph = true;
-                    } else if (decode_graphs_.should_capture_on_miss(skey)) {
-                        cudaError_t cap_begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
-                        if (cap_begin == cudaSuccess) {
-                            std::string cap_err;
-                            const bool body_ok = run_decode_graph_segment(
-                                slot_ids, token_ids, positions, M, segment, do_head, &cap_err,
-                                keep_full_logits_graph_ok, skip_target_sample_eff, use_pb_cert_stage1_graph,
-                                use_graph_ring_argmax);
-                            comm_seq_ = saved_seg_comm_seq;
-                            cudaGraph_t graph = nullptr;
-                            cudaError_t cap_end = cudaStreamEndCapture(stream_, &graph);
-                            if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
-                                cudaGraphExec_t new_exec = nullptr;
+                    } else {
+                        const DecodeGraphKey skey = make_decode_graph_segment_key(gkey_base, segment, cur_engram_bits);
+                        if (decode_graphs_.find(skey, exec)) {
+                            prearmed_bundle = decode_graphs_.arm_segment(gkey_base, segment, skey);
+                            if (!check_cuda(cudaGraphLaunch(exec, stream_), "cudaGraphLaunch decode", err_out)) {
+                                return false;
+                            }
+                            launched_graph = true;
+                        } else if (decode_graphs_.should_capture_on_miss(skey)) {
+                            cudaError_t cap_begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+                            if (cap_begin == cudaSuccess) {
+                                std::string cap_err;
+                                const bool body_ok = run_decode_graph_segment(
+                                    slot_ids, token_ids, positions, M, segment, do_head, &cap_err,
+                                    keep_full_logits_graph_ok, skip_target_sample_eff, use_pb_cert_stage1_graph,
+                                    use_graph_ring_argmax);
+                                comm_seq_ = saved_seg_comm_seq;
+                                cudaGraph_t graph = nullptr;
+                                cudaError_t cap_end = cudaStreamEndCapture(stream_, &graph);
+                                if (body_ok && cap_end == cudaSuccess && graph != nullptr) {
+                                    cudaGraphExec_t new_exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-                                cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
+                                    cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, graph_instantiate_flags());
 #else
-                                cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
+                                    cudaError_t inst_err = cudaGraphInstantiate(&new_exec, graph, nullptr, nullptr, 0);
 #endif
-                                (void)cudaGraphDestroy(graph);
-                                if (inst_err == cudaSuccess && new_exec != nullptr) {
-                                    decode_graphs_.insert(skey, new_exec);
-                                    if (!check_cuda(cudaGraphLaunch(new_exec, stream_), "cudaGraphLaunch new decode", err_out)) {
-                                        return false;
+                                    (void)cudaGraphDestroy(graph);
+                                    if (inst_err == cudaSuccess && new_exec != nullptr) {
+                                        decode_graphs_.insert(skey, new_exec);
+                                        prearmed_bundle = decode_graphs_.arm_segment(gkey_base, segment, skey);
+                                        if (!check_cuda(cudaGraphLaunch(new_exec, stream_), "cudaGraphLaunch new decode", err_out)) {
+                                            return false;
+                                        }
+                                        launched_graph = true;
+                                    } else {
+                                        (void)cudaGetLastError();
+                                        decode_graphs_.record_capture_failure(skey);
+                                        std::fprintf(stderr,
+                                            "[ds41_tp4] rank=%d CUDA Graph instantiate failed for M=%d seg=%u (%s); falling back to prestaged eager\n",
+                                            weights_->rank(), M, static_cast<unsigned>(segment), cudaGetErrorString(inst_err));
                                     }
-                                    launched_graph = true;
                                 } else {
+                                    if (graph != nullptr) (void)cudaGraphDestroy(graph);
                                     (void)cudaGetLastError();
                                     decode_graphs_.record_capture_failure(skey);
-                                    std::fprintf(stderr,
-                                        "[ds41_tp4] rank=%d CUDA Graph instantiate failed for M=%d seg=%u (%s); falling back to prestaged eager\n",
-                                        weights_->rank(), M, static_cast<unsigned>(segment), cudaGetErrorString(inst_err));
-                                }
-                            } else {
-                                if (graph != nullptr) (void)cudaGraphDestroy(graph);
-                                (void)cudaGetLastError();
-                                decode_graphs_.record_capture_failure(skey);
-                                cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
-                                cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
-                                cudaStreamCaptureStatus mhc_cap  = cudaStreamCaptureStatusNone;
-                                cudaStreamCaptureStatus w2_cap   = cudaStreamCaptureStatusNone;
-                                cudaStreamCaptureStatus promo_cap = cudaStreamCaptureStatusNone;
-                                const cudaError_t main_cap_err = cudaStreamIsCapturing(stream_, &main_cap);
-                                const cudaError_t aux_cap_err  = (s_aux_ != nullptr)
-                                    ? cudaStreamIsCapturing(s_aux_, &aux_cap)
-                                    : cudaSuccess;
-                                const cudaError_t mhc_cap_err  = (s_mhc_ != nullptr)
-                                    ? cudaStreamIsCapturing(s_mhc_, &mhc_cap)
-                                    : cudaSuccess;
-                                const cudaError_t w2_cap_err   = (s_w2_ != nullptr)
-                                    ? cudaStreamIsCapturing(s_w2_, &w2_cap)
-                                    : cudaSuccess;
-                                const cudaError_t promo_cap_err = (s_promo_ != nullptr)
-                                    ? cudaStreamIsCapturing(s_promo_, &promo_cap)
-                                    : cudaSuccess;
-                                if (main_cap_err != cudaSuccess || main_cap != cudaStreamCaptureStatusNone ||
-                                    aux_cap_err  != cudaSuccess || aux_cap  != cudaStreamCaptureStatusNone ||
-                                    mhc_cap_err  != cudaSuccess || mhc_cap  != cudaStreamCaptureStatusNone ||
-                                    w2_cap_err   != cudaSuccess || w2_cap   != cudaStreamCaptureStatusNone ||
-                                    promo_cap_err != cudaSuccess || promo_cap != cudaStreamCaptureStatusNone) {
-                                    // Fail closed: do not clear aux_stream_used_ or retry eagerly if
-                                    // any stream is still capturing (or capture query failed).
-                                    std::string msg = "CUDA Graph capture teardown left stream in capture state";
-                                    if (!cap_err.empty()) { msg += " (body="; msg += cap_err; msg += ")"; }
-                                    if (err_out) *err_out = msg;
-                                    std::fprintf(stderr,
-                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s, w2_cap=%d/%s, promo_cap=%d/%s)\n",
-                                        weights_->rank(), msg.c_str(), cudaGetErrorString(cap_end),
-                                        static_cast<int>(main_cap), cudaGetErrorString(main_cap_err),
-                                        static_cast<int>(aux_cap), cudaGetErrorString(aux_cap_err),
-                                        static_cast<int>(mhc_cap), cudaGetErrorString(mhc_cap_err),
-                                        static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err),
-                                        static_cast<int>(promo_cap), cudaGetErrorString(promo_cap_err));
-                                    return false;
-                                }
-                                if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_) {
-                                    decode_graphs_.invalidate_all();
-                                    std::fprintf(stderr,
-                                        "[ds41_tp4] rank=%d fatal capture recovery failure for M=%d seg=%u (end=%s, body=%s)\n",
-                                        weights_->rank(), M, static_cast<unsigned>(segment),
-                                        cudaGetErrorString(cap_end), cap_err.c_str());
-                                    if (err_out) {
-                                        *err_out = c1_moe_pdl_redasync_fatal_
-                                            ? "C1 MoE PDL red.async runtime poisoned during graph capture"
-                                            : "Fatal mHC side-stream/wave recovery state during graph capture";
-                                    }
-                                    return false;
-                                }
-                                if (aux_stream_used_ || aux_stream_drain_failed_ || tp2_promo_open_) {
-                                    // All streams exited capture; join/drain s_aux_ and s_promo_ before clearing
-                                    // the flag and retrying eagerly.
-                                    if (!rejoin_aux_stream_checked(err_out, "capture fallback aux join")) {
+                                    cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
+                                    cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
+                                    cudaStreamCaptureStatus mhc_cap  = cudaStreamCaptureStatusNone;
+                                    cudaStreamCaptureStatus w2_cap   = cudaStreamCaptureStatusNone;
+                                    cudaStreamCaptureStatus promo_cap = cudaStreamCaptureStatusNone;
+                                    const cudaError_t main_cap_err = cudaStreamIsCapturing(stream_, &main_cap);
+                                    const cudaError_t aux_cap_err  = (s_aux_ != nullptr)
+                                        ? cudaStreamIsCapturing(s_aux_, &aux_cap)
+                                        : cudaSuccess;
+                                    const cudaError_t mhc_cap_err  = (s_mhc_ != nullptr)
+                                        ? cudaStreamIsCapturing(s_mhc_, &mhc_cap)
+                                        : cudaSuccess;
+                                    const cudaError_t w2_cap_err   = (s_w2_ != nullptr)
+                                        ? cudaStreamIsCapturing(s_w2_, &w2_cap)
+                                        : cudaSuccess;
+                                    const cudaError_t promo_cap_err = (s_promo_ != nullptr)
+                                        ? cudaStreamIsCapturing(s_promo_, &promo_cap)
+                                        : cudaSuccess;
+                                    if (main_cap_err != cudaSuccess || main_cap != cudaStreamCaptureStatusNone ||
+                                        aux_cap_err  != cudaSuccess || aux_cap  != cudaStreamCaptureStatusNone ||
+                                        mhc_cap_err  != cudaSuccess || mhc_cap  != cudaStreamCaptureStatusNone ||
+                                        w2_cap_err   != cudaSuccess || w2_cap   != cudaStreamCaptureStatusNone ||
+                                        promo_cap_err != cudaSuccess || promo_cap != cudaStreamCaptureStatusNone) {
+                                        // Fail closed: do not clear aux_stream_used_ or retry eagerly if
+                                        // any stream is still capturing (or capture query failed).
+                                        std::string msg = "CUDA Graph capture teardown left stream in capture state";
+                                        if (!cap_err.empty()) { msg += " (body="; msg += cap_err; msg += ")"; }
+                                        if (err_out) *err_out = msg;
+                                        std::fprintf(stderr,
+                                            "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s, w2_cap=%d/%s, promo_cap=%d/%s)\n",
+                                            weights_->rank(), msg.c_str(), cudaGetErrorString(cap_end),
+                                            static_cast<int>(main_cap), cudaGetErrorString(main_cap_err),
+                                            static_cast<int>(aux_cap), cudaGetErrorString(aux_cap_err),
+                                            static_cast<int>(mhc_cap), cudaGetErrorString(mhc_cap_err),
+                                            static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err),
+                                            static_cast<int>(promo_cap), cudaGetErrorString(promo_cap_err));
                                         return false;
                                     }
+                                    if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_) {
+                                        decode_graphs_.invalidate_all();
+                                        std::fprintf(stderr,
+                                            "[ds41_tp4] rank=%d fatal capture recovery failure for M=%d seg=%u (end=%s, body=%s)\n",
+                                            weights_->rank(), M, static_cast<unsigned>(segment),
+                                            cudaGetErrorString(cap_end), cap_err.c_str());
+                                        if (err_out) {
+                                            *err_out = c1_moe_pdl_redasync_fatal_
+                                                ? "C1 MoE PDL red.async runtime poisoned during graph capture"
+                                                : "Fatal mHC side-stream/wave recovery state during graph capture";
+                                        }
+                                        return false;
+                                    }
+                                    if (aux_stream_used_ || aux_stream_drain_failed_ || tp2_promo_open_) {
+                                        // All streams exited capture; join/drain s_aux_ and s_promo_ before clearing
+                                        // the flag and retrying eagerly.
+                                        if (!rejoin_aux_stream_checked(err_out, "capture fallback aux join")) {
+                                            return false;
+                                        }
+                                    }
+                                    std::fprintf(stderr,
+                                        "[ds41_tp4] rank=%d CUDA Graph capture failed for M=%d seg=%u (end=%s, body=%s); falling back to prestaged eager\n",
+                                        weights_->rank(), M, static_cast<unsigned>(segment), cudaGetErrorString(cap_end), cap_err.c_str());
                                 }
-                                std::fprintf(stderr,
-                                    "[ds41_tp4] rank=%d CUDA Graph capture failed for M=%d seg=%u (end=%s, body=%s); falling back to prestaged eager\n",
-                                    weights_->rank(), M, static_cast<unsigned>(segment), cudaGetErrorString(cap_end), cap_err.c_str());
+                            } else {
+                                (void)cudaGetLastError();
+                                decode_graphs_.record_capture_failure(skey);
                             }
-                        } else {
-                            (void)cudaGetLastError();
-                            decode_graphs_.record_capture_failure(skey);
                         }
                     }
                 }
@@ -1747,9 +1950,9 @@ bool Ds41Tp4Runtime::forward_tokens(
 
             uint8_t engram_bits = 0u;
             tp2_pass_open_ = tp2_promo_in_wait_ != 0 || (tp2_rotate_idle_ && M <= 5); // closed behind the last segment, a return before that leaves it open
+            stop_early_prefetch(); // draft -> verify seam: layer 0 starts now (split and non-split graphs)
             if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
-                stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
                 // DS41_TP2_ENGRAM_IN_WAIT: the projections start when a layer waits for the drive. A step with too many rows for
                 // that path never does.
                 const bool l14_early = early_l14_active(M, use_engram_split);
@@ -1980,6 +2183,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     const int ced_tail_mask = ds41::ced_tail::mask_from_env(weights_->world_size(), share_part_ != nullptr);
     const bool single_slot_contig = (M == 1) || contiguous_single_slot;
     const bool ced_active =
+        !wide_decode &&
         ced_env_on &&
         (prompt_total_len > 0u) &&
         single_slot_contig &&
@@ -2027,7 +2231,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     const auto cyclic_entry_layer = [&](int L) noexcept { return sp_ranks() != 3 || is_index_source_layer(L); };
     const int ced_c4_exit_layer = ced_cyclic4_env ? ds41::cyclic4_ced::ced_c4_exit_layer(sp_ranks()) : 36;
     auto sp_eligible = [&](int m_cur) noexcept -> bool {
-        return sp_env_on &&
+        return !wide_decode &&
+               sp_env_on &&
                comm_.sp_prefill_enabled &&
                sp_world_ok() &&
                static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
@@ -2037,14 +2242,20 @@ bool Ds41Tp4Runtime::forward_tokens(
     // a chunk that already runs Cyclic-4 SP stays in it below the entry threshold, down to
     // `sp_ced_cont_min_m` rows.
     auto sp_ced_continue_eligible = [&](int m_cur) noexcept -> bool {
-        return sp_env_on &&
+        return !wide_decode &&
+               sp_env_on &&
                comm_.sp_prefill_enabled &&
                sp_world_ok() &&
                static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_ced_cont_min_m);
     };
-    bool sp_active = sp_eligible(M);
+    bool sp_active = !wide_forward_in_progress_ && sp_eligible(M);
+    if (ds41::tp2_ws::sp_conflicts_with_loan(sp_active, tp2_ws_owner_.lent, !tp2_ws_slots_.empty())) {
+        poison_nvme_offload();
+        if (err_out) *err_out = "SP prefill attempted while workspace loan is active (DS41_TP2_WS_LOAN)";
+        return false;
+    }
     bool sp_cyclic4 = false;
 
     // Pre-select Dual-Microbatch A/B Prefill Ping-Pong BEFORE t=0 Engram prefetch
@@ -2474,8 +2685,11 @@ bool Ds41Tp4Runtime::forward_tokens(
     EngramPrefetchGuard engram_pf_guard{&engram_, false};
     // In a shared pass forward_tokens_shared() starts the reads.
     if (!from_l20 && share_part_ == nullptr && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
-        const int pp_ma = pp_will_run ? pp_sel.split.a_tokens : 0;
-        engram_pf_guard.active = engram_.start_prefetch(slot_ids, token_ids, positions, M, pp_will_run, pp_ma);
+        const bool force_replicated_engram = wide_decode || wide_forward_in_progress_;
+        const int pp_ma = (pp_will_run && !force_replicated_engram) ? pp_sel.split.a_tokens : 0;
+        engram_pf_guard.active = engram_.start_prefetch(
+            slot_ids, token_ids, positions, M, pp_will_run && !force_replicated_engram, pp_ma,
+            force_replicated_engram);
         if (engram_.arm_async_prefill_roce) {
             const bool l1_needed =
                 (cfg_.start_layer <= ds41::kEngramLayers[0]) &&
@@ -3200,12 +3414,13 @@ bool Ds41Tp4Runtime::forward_tokens(
         ? p32k_handoff_glp_folded_
         : (pp_will_run && ced_active && pp_end_layer == 20 && cfg_.end_layer > 20 && glp_hc_fold_layer_active(19));
     const bool scoring_forward = (prompt_total_len == 0u) && single_slot_contig && skip_head;
-    if (!from_l20 && l20_store_.ready() && ced_active && ced_exact_trim && contiguous_single_slot &&
+    if (!from_l20 && (l20_store_.ready() || kept_end_.ready()) && ced_active && ced_exact_trim && contiguous_single_slot &&
         !vis_chunk_active_ && !d_init_streams4 && env_batch_invariant_exact() > 0) {
-        l20_begin_capture(l20_capture.own, slot_ids[0],
-                          pp_will_run ? ds41::l20_ckpt::ChunkShape{positions[0], pp_sel.split.a_tokens, pp_sel.split.b_tokens, true}
-                                      : ds41::l20_ckpt::ChunkShape{positions[0], M, 0, sp_active},
-                          prompt_total_len);
+        const auto shape = pp_will_run
+            ? ds41::l20_ckpt::ChunkShape{positions[0], pp_sel.split.a_tokens, pp_sel.split.b_tokens, true}
+            : ds41::l20_ckpt::ChunkShape{positions[0], M, 0, sp_active};
+        l20_begin_capture(l20_capture.own, slot_ids[0], shape, prompt_total_len);
+        kept_begin(l20_capture.own, slot_ids[0], shape, prompt_total_len);
     }
     if (l20_frontier) {
         if (!ced_active || !ced_exact_trim || pp_will_run) {
@@ -3430,6 +3645,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         // Cold experts are read one layer ahead, but not for a layer that has no rows left.
         tp2_pf_end_layer_ = cfg_.end_layer;
         while (tp2_pf_end_layer_ > kNumEncoderLayers && compute_ced_win_off(tp2_pf_end_layer_ - 1, 0) >= M) --tp2_pf_end_layer_;
+    }
+
+    if (ds41::tp2_ws::sp_conflicts_with_loan(sp_active, tp2_ws_owner_.lent, !tp2_ws_slots_.empty())) {
+        poison_nvme_offload();
+        if (err_out) *err_out = "SP prefill entered layer loop while workspace loan is active (DS41_TP2_WS_LOAN)";
+        return false;
     }
 
     for (int L = loop_start_layer; L < cfg_.end_layer; ++L) {
@@ -3658,6 +3879,20 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         for (int ti = 0; ti < dspark_num_taps_; ++ti) {
             if (dspark_tap_layers_[ti] == L) {
+                if (wide_forward_in_progress_) {
+                    if (wide_tx_capture_taps_ && d_batch_taps_ != nullptr) {
+                        rt_capture_mhc_mean_tap_kernel<<<dim3((kHiddenSize + 255) / 256, cur_M), 256, 0, stream_>>>(
+                            d_h4_a_, nullptr,
+                            d_batch_taps_,
+                            nullptr,
+                            cur_M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize,
+                            nullptr, 0);
+                        pass_validity.set_taps_range(0, cur_M);
+                    } else {
+                        pass_validity.set_taps_range(0, 0);
+                    }
+                    continue;
+                }
                 const int agreed_n_tail = (has_dspark() || capture_seed_rows) ? std::min(cur_M, dspark_tail_target) : 0;
                 const int local_n_tail  = (d_dspark_seed_taps_ != nullptr) ? std::min(cur_M, dspark_tail_target) : 0;
                 const int tail_off      = cur_M - local_n_tail;
@@ -3833,10 +4068,10 @@ bool Ds41Tp4Runtime::forward_tokens(
                 const int next_m_q     = M - compute_ced_compute_off(L + 1, next_win_off);
                 const bool cur_prefill_mhc = force_prefill_class ||
                     (ced_force_prefill && (L >= 20) && (env_batch_invariant_exact() > 0 || cur_M_q > 96)) ||
-                    (cur_M_q > 128 && !(env_batch_invariant_exact() > 0 && cur_M_q <= 1024));
+                    (cur_M_q > 128 && !(env_batch_invariant_exact() > 0 && (cur_M_q <= 1024 || wide_forward_in_progress_)));
                 const bool next_prefill_mhc = force_prefill_class ||
                     (ced_force_prefill && (L + 1 >= 20) && (env_batch_invariant_exact() > 0 || next_m_q > 96)) ||
-                    (next_m_win > 128 && !(env_batch_invariant_exact() > 0 && next_m_win <= 1024));
+                    (next_m_win > 128 && !(env_batch_invariant_exact() > 0 && (next_m_win <= 1024 || wide_forward_in_progress_)));
                 if ((next_win_off > off_q_layer) ||
                     (!cur_prefill_mhc && (compute_ced_compute_off(L + 1, next_win_off) > next_win_off)) ||
                     (cur_prefill_mhc != next_prefill_mhc)) {
@@ -4016,9 +4251,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                 d_slot_last_hidden_, n_live, remaining, kHiddenSize);
         } else {
             rt_capture_last_hidden_kernel<<<dim3((kHiddenSize + 255) / 256, final_M), 256, 0, stream_>>>(
-                d_h4_a_, d_pre_mix_a_, d_tap_slot_dst_,
+                d_h4_a_, d_pre_mix_a_, wide_forward_in_progress_ ? nullptr : d_tap_slot_dst_,
                 remaining ? d_batch_last_hidden_ + static_cast<size_t>(final_off) * kHiddenSize : nullptr,
-                d_slot_last_hidden_, final_M, remaining, kHiddenSize);
+                wide_forward_in_progress_ ? nullptr : d_slot_last_hidden_, final_M, remaining, kHiddenSize);
             pass_validity.set_hidden_range(final_off, final_off + final_M);
         }
     } else {
@@ -4028,13 +4263,16 @@ bool Ds41Tp4Runtime::forward_tokens(
     // Restore base device pointers before post-loop host copies / LM head!
     ced_view.restore();
 
-    // Update committed slot sequence lengths for ALL M rows (even when CED stopped early!)
-    ds41::cold_prefill::commit_slot_seq_runs(
-        slot_ids, positions, M,
-        [&](int32_t s) { sync_dspark_slot_state(s); },
-        [&](int32_t s) { return kv_pool_.slot_seq_len(s); },
-        [&](int32_t s, int32_t len) { kv_pool_.set_slot_seq_len(s, len); });
-    kv_pool_.disarm_completed_resume_redirects(); // DS41_PREFIX_RESUME: disarm once the replay chunk committed
+    // Update committed slot sequence lengths for ALL M rows (skipped during wide_verify;
+    // wide_finish_transaction commits accepted lengths atomically).
+    if (!wide_forward_in_progress_) {
+        ds41::cold_prefill::commit_slot_seq_runs(
+            slot_ids, positions, M,
+            [&](int32_t s) { sync_dspark_slot_state(s); },
+            [&](int32_t s) { return kv_pool_.slot_seq_len(s); },
+            [&](int32_t s, int32_t len) { kv_pool_.set_slot_seq_len(s, len); });
+        kv_pool_.disarm_completed_resume_redirects(); // DS41_PREFIX_RESUME: disarm once the replay chunk committed
+    }
 
     // Seed official 128-token DSpark SWA KV cache from the captured tail taps on prefill chunks
     // and non-speculative decode batches (never on speculative verify where rejected rows exist!).
@@ -4190,10 +4428,34 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         const bool needs_all_logits =
             out && (out->h_local_logits_out != nullptr || out->keep_full_logits);
-        prepare_lm_head(M_head, needs_all_logits);
-        const auto head_path = lm_head_path(M_head, needs_all_logits);
+        const bool wide_dense_head_ready =
+            (d_logits_local_ != nullptr) && (logits_buf_rows_ > 0);
+        const bool use_wide_g16 =
+            wide_forward_in_progress_ && !skip_target_sample_eager && !needs_all_logits &&
+            !last_only_head && !slice_tails_head &&
+            (hw.dtype == ds41::pack::DTYPE_BF16) && (hw.rows <= cert_head_rows_) &&
+            (env_batch_invariant_exact() == 0 || env_cert_int8_in_binv()) &&
+            lmhead_g16_enabled_ && (weights_->lmhead_g16().vocab_local == hw.rows) &&
+            (lmhead_g16_max_rows_ >= ds41::lmhead_g16::kMaxWideRows) &&
+            (d_wide_arg_winners_ != nullptr) &&
+            (wide_dense_head_ready
+                 ? ds41::wide_decode::wide_verify_g16_eligible(M_head, wide_row_cap_)
+                 : (M_head <= wide_row_cap_));
+        const bool use_wide_tiled_dense =
+            !use_wide_g16 && wide_dense_head_ready &&
+            wide_forward_in_progress_ && !skip_target_sample_eager && !needs_all_logits &&
+            !last_only_head && !slice_tails_head &&
+            (hw.dtype == ds41::pack::DTYPE_BF16) &&
+            (d_wide_arg_winners_ != nullptr) && (M_head <= wide_row_cap_);
+        const bool use_wide_winners = use_wide_g16 || use_wide_tiled_dense;
+        ds41::lmhead_g16::HeadPath head_path = ds41::lmhead_g16::HeadPath::kDense;
+        if (!use_wide_winners) {
+            prepare_lm_head(M_head, needs_all_logits);
+            head_path = lm_head_path(M_head, needs_all_logits);
+        }
 
         const bool use_pb_cert_eager =
+            !use_wide_winners &&
             pb_cert_ready_ &&
             (out != nullptr && out->keep_full_logits && out->skip_target_sample &&
              !out->disable_pb_cert && out->h_local_logits_out == nullptr) &&
@@ -4203,7 +4465,24 @@ bool Ds41Tp4Runtime::forward_tokens(
             (hw.dtype == ds41::pack::DTYPE_BF16) &&
             (V_local == pb_cert_head_.layout.V_local);
 
-        if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
+        if (use_wide_g16) {
+            if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
+            if (!run_lmhead_g16(M_head, /*exchange=*/false, err_out)) return false;
+            rt_lm_head_pack_arg_cands_kernel<<<(M_head + 31) / 32, 32, 0, stream_>>>(
+                d_arg_scores_, d_arg_ids_, d_wide_arg_winners_, M_head);
+            if (!check_cuda(cudaPeekAtLastError(), "wide g16 rt_lm_head_pack_arg_cands_kernel", err_out)) {
+                return false;
+            }
+            if (op_prof_) {
+                cudaEventRecord(prof_ev1_, stream_);
+                cudaEventSynchronize(prof_ev1_);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);
+                op_prof_->lm_head_gemm_ms += static_cast<double>(ms);
+            }
+        } else if (use_wide_tiled_dense) {
+            if (!run_wide_dense_lm_head(M_head, vocab_off, V_local, hw, err_out)) return false;
+        } else if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
             // Own threshold only: the ranks meet later, on the host, so there is no collective to join here.
             if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
             if (!run_lmhead_g16(M_head, /*exchange=*/false, err_out)) return false;
@@ -4346,15 +4625,22 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
         // A terminal prompt needs just one candidate. Use the same
         // rank-ordered byte gather as decode, then reproduce both host
-        // hypercube comparisons after the existing sync. M>=16 ensures
-        // room for four candidates in the pinned max_M staging buffer.
-        const bool ring_prompt = last_only && M >= 16 && M <= 128 && prompt_total_len &&
+        // hypercube comparisons after the existing sync.
+        const bool ring_prompt = !use_wide_winners && last_only && M >= 1 && M <= 128 && prompt_total_len &&
+            cfg_.max_batch_tokens >= weights_->world_size() && lm_arg_cap_ >= weights_->world_size() &&
+            d_lm_arg_gather_ != nullptr &&
             weights_->world_size() > 1 &&
             gpu_merge_comm_ready(weights_->world_size(), static_cast<bool>(comm_.allgather_decode_bytes),
                                  comm_.allgather_decode_bytes_graph_capturable) &&
             graph_ring_argmax_;
-        const bool packed = M_head <= kDecodeGraphMaxM;
-        if (packed) {
+        const bool packed = use_wide_winners ||
+            ds41::wide_decode::eager_packed_lm_arg_eligible(
+                M_head, lm_arg_cap_, d_lm_arg_local_ != nullptr, h_lm_arg_out_ != nullptr);
+        if (use_wide_winners) {
+            if (!check_cuda(cudaMemcpyAsync(h_lm_arg_out_, d_wide_arg_winners_,
+                    static_cast<size_t>(M_head) * sizeof(DistributedArgmaxCandidate),
+                    cudaMemcpyDeviceToHost, stream_), "D2H wide eager candidates", err_out)) return false;
+        } else if (packed) {
             // ring_prompt reduces before the host sees the candidate, so fold the slot's state
             // fault in here. The other paths fold it in on the host after the sync below.
             rt_lm_head_pack_arg_cands_kernel<<<(M_head + 31) / 32, 32, 0, stream_>>>(
@@ -4549,6 +4835,42 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         if (!forward_tokens(slot_ids, token_ids, positions, M1, nullptr, &c0_out,
                             nullptr, nullptr, err_out, prompt_total_len)) {
             return false;
+        }
+        if (M2 > ds41::paired_32k::kFullChunkTokens) {
+            // Split absorbed tail back into standard 16K + r so legacy sequential fallback
+            // never runs an oversized single chunk through 28_prefill_pingpong.cuh.
+            const int c1_std = ds41::paired_32k::kFullChunkTokens;
+            const int c2_tail = M2 - c1_std;
+            ForwardOutput c1_out{};
+            c1_out.skip_lm_head = true;
+            ForwardOutput tail_out{};
+            if (out != nullptr) {
+                tail_out.lm_head_last_row_only = out->lm_head_last_row_only;
+                tail_out.skip_lm_head          = out->skip_lm_head;
+                tail_out.disable_pb_cert       = out->disable_pb_cert;
+                tail_out.cold_shield           = out->cold_shield;
+            }
+            if (!forward_tokens(slot_ids + M1, token_ids + M1, positions + M1, c1_std,
+                                nullptr, &c1_out, nullptr, nullptr, err_out, prompt_total_len) ||
+                !forward_tokens(slot_ids + M1 + c1_std, token_ids + M1 + c1_std,
+                                positions + M1 + c1_std, c2_tail,
+                                sample_params ? (sample_params + M1 + c1_std) : nullptr,
+                                out ? &tail_out : nullptr,
+                                nullptr, nullptr, err_out, prompt_total_len)) {
+                quarantine_and_reset_slot();
+                return false;
+            }
+            if (out != nullptr) {
+                out->cold_shield = tail_out.cold_shield;
+                if (!out->skip_lm_head) {
+                    out->sampled.assign(static_cast<size_t>(M2), ds41::runtime::TokenSampleOutput{});
+                    for (size_t i = 0; i < tail_out.sampled.size() &&
+                                       static_cast<size_t>(c1_std) + i < out->sampled.size(); ++i) {
+                        out->sampled[static_cast<size_t>(c1_std) + i] = tail_out.sampled[i];
+                    }
+                }
+            }
+            return true;
         }
         if (!forward_tokens(slot_ids + M1, token_ids + M1, positions + M1, M2,
                             sample_params ? (sample_params + M1) : nullptr, out,
@@ -5282,8 +5604,14 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     reject_if(!p32k_scratch_ready_, "scratch_not_ready");
     reject_if(!p32k_w2_smem_ready_, "w2_smem_not_ready");
     reject_if(!static_cast<bool>(comm_.allgather_host_small), "no_host_allgather");
+    const int p32k_max_c1 = ds41::paired_32k::max_chunk1_tokens(cfg_.max_batch_tokens, sp_ranks());
+    const bool p32k_tail_ok =
+        (M2 <= ds41::paired_32k::kFullChunkTokens) ||
+        (((M2 - ds41::paired_32k::kFullChunkTokens) % ds41::paired_32k::kTailAbsorbAlign) == 0 &&
+         prompt_total_len > 0u &&
+         static_cast<int64_t>(positions[M1]) + static_cast<int64_t>(M2) == static_cast<int64_t>(prompt_total_len));
     reject_if(M1 != ds41::paired_32k::kFullChunkTokens, "chunk0_not_16k");
-    reject_if(M2 < ds41::paired_32k::kMinSecondChunkTokens || M2 > ds41::paired_32k::kFullChunkTokens, "chunk1_out_of_range");
+    reject_if(M2 < ds41::paired_32k::kMinSecondChunkTokens || M2 > p32k_max_c1 || !p32k_tail_ok, "chunk1_out_of_range");
     reject_if(!contiguous_single_slot, "not_contiguous_single_slot");
     reject_if((positions[0] % ds41::paired_32k::kFullChunkTokens) != 0, "unaligned_pos0");
     reject_if(has_pending_vis, "vision_active");
@@ -5318,6 +5646,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     ds41::pingpong::PingPongConfig pp_cfg_base = ds41::pingpong::PingPongConfig::from_env();
     pp_cfg_base.world_size = weights_->world_size();
     pp_cfg_base.sp_active = true;
+    pp_cfg_base.paired_32k_chunk = true;
     pp_cfg_base.hard_ram_floor_mib = std::max<uint64_t>(ds41::paired_32k::kHardMinFreeRamMiB, min_free_ram_mib_);
     ds41::pingpong::apply_runtime_min_tokens(pp_cfg_base, std::getenv("DS41_PREFILL_PINGPONG_MIN_M"));
     reject_if(!ds41::pingpong::can_select_hybrid_16k(pp_cfg_base, M1) ||
@@ -5692,9 +6021,10 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     // DS41_L20_CKPT: chunk 1 may end a prompt; chunk 0 ends too far below it. If chunk 1 has no decoder
     // rows either, the capture is dropped with this scope: the next chunk has all rows a resume needs.
     L20CaptureScope l20_capture(this, /*keep_outer=*/false);
-    if (l20_store_.ready() && ced_exact_trim && env_batch_invariant_exact() > 0) {
-        l20_begin_capture(l20_capture.own, slot_ids[0],
-                          {positions[M1], pp_sel2.split.a_tokens, pp_sel2.split.b_tokens, true}, prompt_total_len);
+    if ((l20_store_.ready() || kept_end_.ready()) && ced_exact_trim && env_batch_invariant_exact() > 0) {
+        const ds41::l20_ckpt::ChunkShape shape{positions[M1], pp_sel2.split.a_tokens, pp_sel2.split.b_tokens, true};
+        l20_begin_capture(l20_capture.own, slot_ids[0], shape, prompt_total_len);
+        kept_begin(l20_capture.own, slot_ids[0], shape, prompt_total_len);
     }
 
     // Execute L0..L19 paired 32K W1/W3 encoder!
@@ -5877,4 +6207,441 @@ std::vector<ds41::SmallSwitch> Ds41Tp4Runtime::small_switches() const {
         // One node waits by default, and two nodes write their own counts at the end.
         {"engram_in_wait", waves && tp_policy_.sharded_engram ? static_cast<uint64_t>(tp2_engram_in_wait_) : 0u},
     };
+}
+
+// ============================================================================
+// Wide Speculative Verification Runtime Implementation (Stage A2 / A3)
+// ============================================================================
+
+bool Ds41Tp4Runtime::run_wide_dense_lm_head(
+    int M_head,
+    int vocab_off,
+    int V_local,
+    const DenseTensorView& hw,
+    std::string* err_out
+) {
+    if (M_head <= 0 || M_head > wide_row_cap_ || V_local <= 0 || !hw.valid() ||
+        hw.dtype != ds41::pack::DTYPE_BF16 || d_wide_arg_winners_ == nullptr || d_logits_local_ == nullptr) {
+        if (err_out) *err_out = "Invalid arguments or uninitialized buffers in run_wide_dense_lm_head";
+        return false;
+    }
+    const size_t tile_cap_elems =
+        static_cast<size_t>(logits_buf_rows_) * static_cast<size_t>(hw.rows);
+    int strip_v = 4096;
+    if (static_cast<size_t>(M_head) * static_cast<size_t>(strip_v) > tile_cap_elems) {
+        strip_v = static_cast<int>(tile_cap_elems / static_cast<size_t>(M_head)) & ~127;
+    }
+    if (strip_v < 128) {
+        if (err_out) *err_out = "d_logits_local_ too small for wide tiled dense LM head strip";
+        return false;
+    }
+    const auto* w_bf16 = static_cast<const __nv_bfloat16*>(hw.data);
+    for (int v0 = 0; v0 < V_local; v0 += strip_v) {
+        const int nv = std::min(strip_v, V_local - v0);
+        const __nv_bfloat16* w_strip = w_bf16 + static_cast<size_t>(v0) * kHiddenSize;
+        if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
+        if (!check_cuda(launch_linear_dense<false, 0>(
+                            d_x_norm_, w_strip, hw.dtype, d_logits_local_,
+                            M_head, nv, kHiddenSize, 1.0f, nullptr, stream_,
+                            /*force_prefill_kernels=*/false,
+                            /*batch_inv_override=*/1,
+                            /*tc_decode_gemv_override=*/1),
+                        "wide dense lm_head strip", err_out)) {
+            return false;
+        }
+        if (op_prof_) {
+            cudaEventRecord(prof_ev1_, stream_);
+            cudaEventSynchronize(prof_ev1_);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);
+            op_prof_->lm_head_gemm_ms += static_cast<double>(ms);
+            cudaEventRecord(prof_ev0_, stream_);
+        }
+        rt_lm_head_local_argmax_kernel<false><<<M_head, 256, 0, stream_>>>(
+            d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+            d_arg_scores_, d_arg_ids_, M_head, nv, vocab_off + v0,
+            (v0 == 0) ? d_x_norm_ : nullptr);
+        if (!check_cuda(cudaPeekAtLastError(), "wide rt_lm_head_local_argmax_kernel", err_out)) {
+            return false;
+        }
+        rt_lm_head_merge_strip_kernel<<<(M_head + 255) / 256, 256, 0, stream_>>>(
+            d_arg_scores_, d_arg_ids_, d_wide_arg_winners_, M_head, (v0 == 0) ? 1 : 0);
+        if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_merge_strip_kernel", err_out)) {
+            return false;
+        }
+        if (op_prof_) {
+            cudaEventRecord(prof_ev1_, stream_);
+            cudaEventSynchronize(prof_ev1_);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);
+            op_prof_->lm_head_argmax_ms += static_cast<double>(ms);
+        }
+    }
+    return true;
+}
+
+bool Ds41Tp4Runtime::wide_begin_and_forward(
+    const ds41::wide_verify::WidePlan& plan,
+    uint64_t seq,
+    uint32_t wire_flags,
+    ForwardOutput* out,
+    std::string* err_out
+) {
+    if (!wide_verify_ready()) {
+        if (err_out) *err_out = "wide_verify storage not initialized";
+        return false;
+    }
+    if (wide_tx_active_) {
+        if (err_out) *err_out = "wide_verify transaction already active";
+        return false;
+    }
+    if (plan.total_rows <= 0 || plan.total_rows > wide_row_cap_ ||
+        plan.runs.empty() || static_cast<int>(plan.runs.size()) > wide_run_cap_ ||
+        plan.total_even_records > wide_even_cap_) {
+        if (err_out) *err_out = "wide_verify plan exceeds initialized capacity";
+        return false;
+    }
+    if ((wire_flags & ds41::wide_verify::kWideFwdFlagHasSampleParams) == 0u ||
+        (wire_flags & ~ds41::wide_verify::kWideFwdAllowedFlagsMask) != 0u) {
+        if (err_out) *err_out = "wide_verify invalid wire flags";
+        return false;
+    }
+    if ((wire_flags & ds41::wide_verify::kWideFwdFlagCaptureTaps) != 0u &&
+        has_dspark() && plan.total_rows > dspark_max_tap_rows_) {
+        if (err_out) *err_out = "wide_verify plan exceeds DSpark batch tap capacity";
+        return false;
+    }
+    if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
+        if (!finish_pending_async_checkpoint(err_out)) return false;
+    }
+    if (has_pending_dspark_seed()) {
+        if (!flush_pending_dspark_seed(err_out)) return false;
+    }
+    if (has_inflight_dspark_win_slots()) {
+        if (!flush_and_sync_pending_dspark_window(err_out)) return false;
+    }
+
+    const size_t C = plan.runs.size();
+    wide_tx_runs_ = plan.runs;
+    wide_tx_journal_.resize(C);
+
+    // 1. Validate slots, make shared tail pages private, and capture host journal BEFORE mutating any KV state.
+    for (size_t i = 0; i < C; ++i) {
+        auto& run = wide_tx_runs_[i];
+        run.keep = 0;
+        if (!kv_pool_.slot_wide_eligible(run.slot)) {
+            if (err_out) *err_out = "wide_verify slot ineligible (active fork/snapshot/redirect or fault)";
+            return false;
+        }
+        if (kv_pool_.slot_seq_len(run.slot) != run.base) {
+            if (err_out) {
+                *err_out = "wide_verify slot_seq_len mismatch with plan base (slot=" +
+                           std::to_string(run.slot) + " kv_seq_len=" +
+                           std::to_string(kv_pool_.slot_seq_len(run.slot)) + " plan_base=" +
+                           std::to_string(run.base) + ")";
+            }
+            return false;
+        }
+        if (!kv_pool_.prepare_slot_cow_for_append(run.slot, stream_)) {
+            if (err_out) *err_out = "wide_verify COW prepare_slot_cow_for_append failed";
+            return false;
+        }
+        auto& je = wide_tx_journal_[i];
+        je = {};
+        je.reset_epoch = kv_pool_.slot_reset_epoch(run.slot);
+        je.history_len = run.base;
+        je.old_seq_len = run.base;
+        for (int src = 0; src < kNumKvSources; ++src) {
+            const int ratio = kKvCompressRatios[src];
+            const int comp_len = kv_pool_.slot_comp_len(run.slot, src);
+            if (comp_len != run.base / ratio) {
+                if (err_out) *err_out = "wide_verify slot_comp_len inconsistent with base";
+                return false;
+            }
+            je.old_page_counts[src] = kv_pool_.slot_page_count(run.slot, src);
+            je.old_comp_lens[src]   = comp_len;
+        }
+    }
+
+    // 2. Reserve compressed KV pages across ALL runs and ALL 4 sources before Layer 0.
+    // On any failure, roll back every previously reserved run cleanly.
+    size_t reserved_runs = 0;
+    for (size_t i = 0; i < C; ++i) {
+        const auto& run = wide_tx_runs_[i];
+        int min_comp[kNumKvSources];
+        for (int src = 0; src < kNumKvSources; ++src) {
+            const int ratio = kKvCompressRatios[src];
+            min_comp[src] = ds41::wide_verify::kv_reserve_end(run.base, run.count, ratio);
+            if (min_comp[src] < 0) {
+                for (size_t r = 0; r < reserved_runs; ++r) {
+                    for (int s = 0; s < kNumKvSources; ++s) {
+                        kv_pool_.rollback_compressed_capacity(
+                            wide_tx_runs_[r].slot, s,
+                            wide_tx_journal_[r].old_page_counts[s],
+                            wide_tx_journal_[r].old_comp_lens[s], stream_);
+                    }
+                }
+                if (err_out) *err_out = "wide_verify kv_reserve_end overflow";
+                return false;
+            }
+        }
+        if (!kv_pool_.ensure_compressed_capacity_all_sources(
+                run.slot, min_comp, stream_, /*update_comp_len=*/true)) {
+            for (size_t r = 0; r < reserved_runs; ++r) {
+                for (int s = 0; s < kNumKvSources; ++s) {
+                    kv_pool_.rollback_compressed_capacity(
+                        wide_tx_runs_[r].slot, s,
+                        wide_tx_journal_[r].old_page_counts[s],
+                        wide_tx_journal_[r].old_comp_lens[s], stream_);
+                }
+            }
+            if (err_out) *err_out = "wide_verify compressed KV reservation failed";
+            return false;
+        }
+        for (int src = 0; src < kNumKvSources; ++src) {
+            kv_pool_.csa2_certs().note_write(run.slot, src, run.base / kKvCompressRatios[src]);
+        }
+        ++reserved_runs;
+    }
+
+    // 3. Upload WideRun[C] (keep=0) and row->run_idx map [M].
+    wide_tx_row_run_idx_.assign(static_cast<size_t>(plan.total_rows), -1);
+    for (size_t i = 0; i < C; ++i) {
+        const auto& run = wide_tx_runs_[i];
+        for (int32_t j = 0; j < run.count; ++j) {
+            wide_tx_row_run_idx_[static_cast<size_t>(run.first + j)] = static_cast<int32_t>(i);
+        }
+    }
+    if (!check_cuda(cudaMemcpyAsync(d_wide_runs_, wide_tx_runs_.data(),
+                                    C * sizeof(ds41::wide_verify::WideRun),
+                                    cudaMemcpyHostToDevice, stream_),
+                    "H2D d_wide_runs (begin)", err_out) ||
+        !check_cuda(cudaMemcpyAsync(d_wide_row_run_idx_, wide_tx_row_run_idx_.data(),
+                                    static_cast<size_t>(plan.total_rows) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_),
+                    "H2D d_wide_row_run_idx", err_out)) {
+        for (size_t r = 0; r < C; ++r) {
+            kv_pool_.csa2_certs().rewind_slot(wide_tx_runs_[r].slot, wide_tx_journal_[r].old_seq_len);
+            for (int s = 0; s < kNumKvSources; ++s) {
+                kv_pool_.rollback_compressed_capacity(
+                    wide_tx_runs_[r].slot, s,
+                    wide_tx_journal_[r].old_page_counts[s],
+                    wide_tx_journal_[r].old_comp_lens[s], stream_);
+            }
+        }
+        return false;
+    }
+
+    // 4. Convert wire sample params and execute the single eager target forward pass.
+    std::vector<ds41::SampleParams> sps(static_cast<size_t>(plan.total_rows));
+    for (int i = 0; i < plan.total_rows; ++i) {
+        const auto& wp = plan.row_sample_params[static_cast<size_t>(i)];
+        sps[static_cast<size_t>(i)] = ds41::SampleParams{wp.seed, wp.temperature, wp.top_p, wp.top_k};
+    }
+
+    wide_tx_active_       = true;
+    wide_tx_seq_          = seq;
+    wide_tx_capture_taps_ = (wire_flags & ds41::wide_verify::kWideFwdFlagCaptureTaps) != 0u;
+
+    struct WideFwdScope {
+        bool& flag;
+        ~WideFwdScope() noexcept { flag = false; }
+    } wide_fwd_scope{wide_forward_in_progress_};
+    wide_forward_in_progress_ = true;
+
+    const bool ok = forward_tokens(
+        plan.row_slots.data(), plan.row_tokens.data(), plan.row_positions.data(),
+        plan.total_rows, sps.data(), out, nullptr, nullptr, err_out, /*prompt_total_len=*/0u);
+    if (!ok) {
+        // Roll back journaled KV reservations on forward failure so no partial pages leak.
+        (void)wide_abort_transaction(seq, nullptr);
+        return false;
+    }
+    return true;
+}
+
+bool Ds41Tp4Runtime::wide_finish_transaction(
+    uint64_t seq,
+    bool is_abort,
+    const ds41::wide_verify::WideFinishItem* items,
+    size_t count,
+    std::string* err_out
+) {
+    if (!wide_tx_active_) {
+        if (err_out) *err_out = "wide_finish_transaction called with no active transaction";
+        return false;
+    }
+    if (seq != wide_tx_seq_) {
+        if (err_out) *err_out = "wide_finish_transaction sequence mismatch";
+        return false;
+    }
+    const size_t C = wide_tx_runs_.size();
+    if (!items || count != C) {
+        if (err_out) *err_out = "wide_finish_transaction run count mismatch";
+        return false;
+    }
+
+    for (size_t i = 0; i < C; ++i) {
+        const auto& run = wide_tx_runs_[i];
+        const auto& je  = wide_tx_journal_[i];
+        if (items[i].slot != run.slot) {
+            if (err_out) *err_out = "wide_finish_transaction slot order mismatch";
+            return false;
+        }
+        if (kv_pool_.slot_reset_epoch(run.slot) != je.reset_epoch) {
+            if (err_out) *err_out = "wide_finish_transaction stale slot reset epoch";
+            return false;
+        }
+        if (items[i].accepted_inputs < 0 || items[i].accepted_inputs > run.count) {
+            if (err_out) *err_out = "wide_finish_transaction accepted_inputs out of range";
+            return false;
+        }
+        if (is_abort && items[i].accepted_inputs != 0) {
+            if (err_out) *err_out = "wide_finish_transaction abort requires zero accepted_inputs";
+            return false;
+        }
+        wide_tx_runs_[i].keep = is_abort ? 0 : items[i].accepted_inputs;
+    }
+
+    auto clear_tx = [&]() noexcept {
+        wide_tx_active_ = false;
+        wide_tx_capture_taps_ = false;
+        wide_tx_seq_ = 0u;
+    };
+
+    if (is_abort) {
+        for (size_t i = 0; i < C; ++i) {
+            const auto& run = wide_tx_runs_[i];
+            const auto& je  = wide_tx_journal_[i];
+            kv_pool_.csa2_certs().rewind_slot(run.slot, je.old_seq_len);
+            for (int src = 0; src < kNumKvSources; ++src) {
+                kv_pool_.rollback_compressed_capacity(
+                    run.slot, src, je.old_page_counts[src], je.old_comp_lens[src], stream_);
+            }
+            kv_pool_.set_slot_seq_len(run.slot, je.old_seq_len);
+            clear_rolled_back_slot_fault(run.slot, je.old_seq_len);
+        }
+        clear_tx();
+        return check_cuda(cudaStreamSynchronize(stream_), "wide_finish_transaction(abort) sync", err_out);
+    }
+
+    // 1. Upload finalized keep counts and commit staged SWA + deferred carry state.
+    if (!check_cuda(cudaMemcpyAsync(d_wide_runs_, wide_tx_runs_.data(),
+                                    C * sizeof(ds41::wide_verify::WideRun),
+                                    cudaMemcpyHostToDevice, stream_),
+                    "H2D d_wide_runs (finish)", err_out)) {
+        clear_tx();
+        return false;
+    }
+    rt_wide_swa_commit_kernel<<<dim3(kSwaWindow, kv_pool_.num_layers(), static_cast<unsigned int>(C)), 256, 0, stream_>>>(
+        d_wide_swa_stage_, d_wide_runs_, kv_pool_.d_win_ring(),
+        kv_pool_.num_layers(), wide_row_cap_, static_cast<int>(C));
+    if (!check_cuda(cudaPeekAtLastError(), "rt_wide_swa_commit_kernel", err_out)) {
+        clear_tx();
+        return false;
+    }
+    rt_wide_carry_commit_kernel<<<dim3(3, static_cast<unsigned int>(C)), 256, 0, stream_>>>(
+        d_wide_runs_, d_wide_even_ckv_, d_wide_even_cscore_,
+        kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
+        static_cast<int>(C), wide_even_cap_);
+    if (!check_cuda(cudaPeekAtLastError(), "rt_wide_carry_commit_kernel", err_out)) {
+        clear_tx();
+        return false;
+    }
+
+    // 2. Finalize compressed KV lengths / trailing pages via truncate_slot(..., device_committed=true),
+    //    scatter all kept slot hidden states + taps in ONE launch, and commit all DSpark window
+    //    rows in ONE batched commit_dspark_window_from_batch call (replacing up to 256 small D2D
+    //    copies and 128 per-slot seed launches on both rank 0 and workers).
+    const bool capture_dspark_taps = wide_tx_capture_taps_ && has_dspark();
+    const int max_valid_tap_row = capture_dspark_taps
+        ? std::min(dspark_last_batch_m_, dspark_max_tap_rows_)
+        : 0;
+    bool any_kept = false;
+    for (size_t i = 0; i < C; ++i) {
+        const auto& run = wide_tx_runs_[i];
+        const int32_t new_len = run.base + run.keep;
+        const int32_t hi_len  = run.base + run.count;
+        kv_pool_.set_slot_seq_len(run.slot, hi_len);
+        if (!kv_pool_.truncate_slot(run.slot, new_len, stream_, /*device_committed=*/true)) {
+            clear_tx();
+            if (err_out) *err_out = "wide_finish_transaction truncate_slot failed";
+            return false;
+        }
+        clear_rolled_back_slot_fault(run.slot, new_len);
+
+        if (run.keep > 0) {
+            any_kept = true;
+            const int32_t last_row = run.first + run.keep - 1;
+            if (capture_dspark_taps) {
+                if (run.slot < 0 || run.slot >= cfg_.max_slots ||
+                    last_row < 0 || last_row >= max_valid_tap_row) {
+                    clear_tx();
+                    if (err_out) *err_out = "Invalid slot_id or batch_row in wide_finish_transaction tap commit";
+                    return false;
+                }
+                if (static_cast<size_t>(run.slot) < wide_slot_tap_invalid_.size()) {
+                    wide_slot_tap_invalid_[static_cast<size_t>(run.slot)] = 0u;
+                }
+                if (run.keep >= kSwaWindow) {
+                    // Skipping a longer prefix: invalidate old window metadata before rebuilding last 128 positions.
+                    truncate_dspark_window_slot(run.slot, 0);
+                } else {
+                    truncate_dspark_window_slot(run.slot, run.base);
+                }
+            } else {
+                reset_dspark_window_slot(run.slot);
+                if (static_cast<size_t>(run.slot) < wide_slot_tap_invalid_.size()) {
+                    wide_slot_tap_invalid_[static_cast<size_t>(run.slot)] = 1u;
+                }
+            }
+        }
+    }
+
+    if (any_kept) {
+        if (capture_dspark_taps && (async_ckpt_faulted_ || async_ckpt_fsm_.active)) {
+            if (!finish_pending_async_checkpoint(err_out)) {
+                clear_tx();
+                return false;
+            }
+        }
+        const int tap_elems = capture_dspark_taps ? (dspark_num_taps_ * kHiddenSize) : 0;
+        const int max_v8 = std::max(kHiddenSize >> 3, tap_elems >> 3);
+        const int scatter_blocks = (max_v8 + 255) / 256;
+        rt_wide_commit_slot_taps_hidden_kernel<<<dim3(static_cast<unsigned int>(scatter_blocks), static_cast<unsigned int>(C)), 256, 0, stream_>>>(
+            d_wide_runs_, d_batch_last_hidden_, d_slot_last_hidden_,
+            capture_dspark_taps ? d_batch_taps_ : nullptr,
+            capture_dspark_taps ? d_slot_taps_ : nullptr,
+            static_cast<int>(C), cfg_.max_slots, kHiddenSize, tap_elems, max_valid_tap_row);
+        if (!check_cuda(cudaPeekAtLastError(), "rt_wide_commit_slot_taps_hidden_kernel", err_out)) {
+            clear_tx();
+            return false;
+        }
+        if (capture_dspark_taps) {
+            const auto win_batch = ds41::wide_verify::build_wide_dspark_window_batch(wide_tx_runs_, kSwaWindow);
+            if (!win_batch.win_slots.empty()) {
+                if (!commit_dspark_window_from_batch(
+                        win_batch.win_slots.data(), win_batch.win_rows.data(), win_batch.win_pos.data(),
+                        static_cast<int>(win_batch.win_slots.size()), err_out,
+                        /*defer_to_draft_prologue=*/false)) {
+                    invalidate_dspark_win_slots(
+                        win_batch.win_slots.data(), static_cast<int>(win_batch.win_slots.size()));
+                    clear_tx();
+                    return false;
+                }
+            }
+        }
+    }
+
+    clear_tx();
+    return check_cuda(cudaStreamSynchronize(stream_), "wide_finish_transaction sync", err_out);
+}
+
+bool Ds41Tp4Runtime::wide_abort_transaction(uint64_t seq, std::string* err_out) {
+    if (!wide_tx_active_) return true;
+    std::vector<ds41::wide_verify::WideFinishItem> zeros(wide_tx_runs_.size());
+    for (size_t i = 0; i < wide_tx_runs_.size(); ++i) {
+        zeros[i] = {wide_tx_runs_[i].slot, 0};
+    }
+    return wide_finish_transaction(seq, /*is_abort=*/true, zeros.data(), zeros.size(), err_out);
 }

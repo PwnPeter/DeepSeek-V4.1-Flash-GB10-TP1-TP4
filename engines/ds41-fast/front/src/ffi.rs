@@ -599,6 +599,7 @@ impl Default for MockVision {
 pub struct LoadedEngine {
     lib: *mut c_void,
     eng: *mut c_void,
+    world_size: u32,
     fn_destroy: FnDestroy,
     fn_info: FnInfo,
     fn_submit: FnSubmit,
@@ -833,6 +834,7 @@ impl LoadedEngine {
             Ok(Self {
                 lib,
                 eng,
+                world_size: load_cfg.world_size,
                 fn_destroy,
                 fn_info,
                 fn_submit,
@@ -867,6 +869,10 @@ impl LoadedEngine {
                 _vision_pack_path: c_vision_pack,
             })
         }
+    }
+
+    pub fn world_size(&self) -> u32 {
+        self.world_size
     }
 
     pub fn info(&self) -> Ds41EngineInfo {

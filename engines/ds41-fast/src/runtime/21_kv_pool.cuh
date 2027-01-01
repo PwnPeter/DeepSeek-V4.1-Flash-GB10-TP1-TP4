@@ -972,12 +972,11 @@ bool Ds41KvPool::snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream
         return false;
     }
 
-    // 3. Arm verify-batch even-token recording for this slot
-    const int32_t base_i32 = static_cast<int32_t>(base_pos);
-    if (cudaMemcpyAsync(d_slot_snap_base_ + slot_id, &base_i32, sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(slot_id) * 3 * kMaxSpecEvenSlots,
-                        0xFF, 3 * kMaxSpecEvenSlots * sizeof(int32_t), stream) != cudaSuccess) {
+    // 3. Arm verify-batch even-token recording for this slot via 1-warp by-value kernel
+    //    (eliminates pageable stack H2D + separate cudaMemsetAsync).
+    rt_kv_arm_spec_even_kernel<<<1, 32, 0, stream>>>(
+        d_slot_snap_base_, d_spec_even_pos_, slot_id, static_cast<int32_t>(base_pos));
+    if (cudaGetLastError() != cudaSuccess) {
         return false;
     }
 
@@ -1356,7 +1355,7 @@ bool Ds41KvPool::prepare_fork_slots(
             return false;
         }
         const int flen = (fork_lens != nullptr) ? fork_lens[f] : 1;
-        if (flen < 1 || flen > ds41::ytree_p28a::kMaxForkLen || (f && flen != 1)) {
+        if (flen < 1 || flen > ds41::kv_layout::kMaxForkBranchLen || (f && flen != 1)) {
             return false;
         }
         csa2_certs_.invalidate_slot(fork_slots[f]);
@@ -1477,11 +1476,9 @@ bool Ds41KvPool::prepare_fork_slots(
             // so the already-running `rt_csa2_record_spec_even_kernel` captures every even position in
             // `[pos_s .. pos_s + flen - 1]` for exact 0-ULP partial-continuation 2:1 carry commit!
             if (!fuse && flen > 1 && d_slot_snap_base_ != nullptr && d_spec_even_pos_ != nullptr) {
-                const int32_t ps_i32 = static_cast<int32_t>(pos_s);
-                if (cudaMemcpyAsync(d_slot_snap_base_ + fork_slot, &ps_i32, sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-                    cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(fork_slot) * 3 * kMaxSpecEvenSlots,
-                                    0xFF, 3 * kMaxSpecEvenSlots * sizeof(int32_t), stream) != cudaSuccess) {
+                rt_kv_arm_spec_even_kernel<<<1, 32, 0, stream>>>(
+                    d_slot_snap_base_, d_spec_even_pos_, fork_slot, static_cast<int32_t>(pos_s));
+                if (cudaGetLastError() != cudaSuccess) {
                     return fail_cuda_fork();
                 }
             }
@@ -1767,6 +1764,22 @@ void Ds41KvPool::set_slot_comp_len(int slot_id, int src_idx, int new_comp_len) {
 
 uint64_t Ds41KvPool::slot_reset_epoch(int slot_id) const noexcept {
     return (slot_id >= 0 && slot_id < max_slots_) ? slot_reset_epoch_[slot_id] : 0ULL;
+}
+
+bool Ds41KvPool::slot_wide_eligible(int slot_id) const noexcept {
+    if (slot_id < 0 || slot_id >= max_slots_) return false;
+    if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
+    if (num_active_forks_ > 0 || active_spec_snapshots_ > 0 ||
+        staged_spec_active_ || active_staged_slots_ > 0) return false;
+    if (slot_snap_valid_[static_cast<size_t>(slot_id)] != 0u) return false;
+    if (resume_redirect_armed(slot_id)) return false;
+    return true;
+}
+
+bool Ds41KvPool::prepare_slot_cow_for_append(int slot_id, cudaStream_t stream) {
+    if (slot_id < 0 || slot_id >= max_slots_) return false;
+    if (!page_shares_.active()) return true;
+    return cow_shared_tail_pages_(slot_id, stream);
 }
 
 

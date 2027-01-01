@@ -218,18 +218,18 @@ void test_kv_search_per_source_gate_and_graph_key() {
     CHECK(lctx::kv_search_parts(3u, 9, 1000, false, 2) == 0u);         // rows > 8 rejected
 
     // DecodeGraphKey safety across the 32,768 -> 32,769 ratio-2 transition:
-    // SegB (L2, L8), SegC (L14), and Full MUST distinguish bit 3 (0x08) in longctx_flags;
+    // SegB (L2, L8), SegC (L14), and Full MUST distinguish bit 4 (0x10) in longctx_flags;
     // SegA (embed + L0, no CSA2 indexers) shares across the boundary!
     rt::DecodeGraphKey k_32k{};
     k_32k.M = 6;
     k_32k.do_head = 1;
     k_32k.kernel_flags = 64u; // >= 16384
-    k_32k.longctx_flags = 3u | (lctx::kv_search_back_fits(32768, 2) ? 0u : 8u);
+    k_32k.longctx_flags = 3u | (lctx::kv_search_back_fits(32768, 2) ? 0u : 0x10u);
     rt::DecodeGraphKey k_over = k_32k;
-    k_over.longctx_flags = 3u | (lctx::kv_search_back_fits(32769, 2) ? 0u : 8u);
+    k_over.longctx_flags = 3u | (lctx::kv_search_back_fits(32769, 2) ? 0u : 0x10u);
 
     CHECK(k_32k.longctx_flags == 3u);
-    CHECK(k_over.longctx_flags == 11u);
+    CHECK(k_over.longctx_flags == 19u);
     CHECK(!(k_32k == k_over));
     rt::DecodeGraphKeyHash gh{};
     CHECK(gh(k_32k) != gh(k_over));

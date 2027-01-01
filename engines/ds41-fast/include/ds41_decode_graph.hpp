@@ -35,6 +35,9 @@ namespace ds41::runtime {
 // ============================================================================
 
 inline constexpr int kDecodeGraphMaxM = kMaxVerifyRows;
+inline constexpr int kActiveGraphMaxM = 512;
+static_assert(kActiveGraphMaxM >= kDecodeGraphMaxM && (kActiveGraphMaxM % 64) == 0,
+              "kActiveGraphMaxM must be >= kDecodeGraphMaxM and 64-row aligned");
 
 // 100%-Graphed Multi-User C2..C16 Canonical Decode Buckets (24 entries):
 //   - Single-user / small batches: 1..8
@@ -46,8 +49,48 @@ inline constexpr std::array<int, 24> kCanonicalDecodeBuckets = {
     1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 160, 192
 };
 
+// GO #1: C=16 intermediate decode buckets matching `ds41::profiled_budget::kC16IntermediateBuckets`.
+// M=44 is already admitted in the speculative 9..48 band; the 7 shapes above 48
+// ({52, 60, 72, 88, 104, 112, 120}) receive 1st-hit speculative capture inside a bounded
+// 48-entry tier (<=25% of kDefaultMaxEntries=192) that never evicts canonical/hot entries.
+inline constexpr std::array<int, 8> kC16IntermediateDecodeBuckets = {
+    44, 52, 60, 72, 88, 104, 112, 120
+};
+
+inline constexpr bool is_c16_intermediate_decode_bucket(int M) noexcept {
+    for (int b : kC16IntermediateDecodeBuckets) {
+        if (b == M) return true;
+    }
+    return false;
+}
+
+// Active-128 Extended Decode Graph Buckets (M = 193..512, exact M only, never rounded up with
+// fictitious KV writes). Priority shapes {256, 384, 512} (128 roots x K=1,2,3) admit on first
+// recurrence; the other five extended buckets gate on 3 sightings so cold shapes never pollute
+// the separate 24-entry large-exec partition.
+inline constexpr std::array<int, 8> kExtendedDecodeBuckets = {
+    224, 256, 288, 320, 352, 384, 448, 512
+};
+inline constexpr std::array<int, 3> kPriorityExtendedDecodeBuckets = {
+    256, 384, 512
+};
+
 inline constexpr bool is_canonical_decode_bucket(int M) noexcept {
     for (int b : kCanonicalDecodeBuckets) {
+        if (b == M) return true;
+    }
+    return false;
+}
+
+inline constexpr bool is_extended_decode_bucket(int M) noexcept {
+    for (int b : kExtendedDecodeBuckets) {
+        if (b == M) return true;
+    }
+    return false;
+}
+
+inline constexpr bool is_priority_extended_decode_bucket(int M) noexcept {
+    for (int b : kPriorityExtendedDecodeBuckets) {
         if (b == M) return true;
     }
     return false;
@@ -279,17 +322,19 @@ inline void for_each_lctx_launch(const int32_t* slots, int M, int capacity, Laun
     });
 }
 
-// DS41_CSA2_SHARED_BIGM (default 1, 0 disables): decode steps of 9 to 192 rows read each index page
-// once per group of rows of one slot, not once per row. The groups are a device input
-// (LctxQueryGroups), so one captured graph per row count serves every split of the rows between
-// streams.
+// DS41_CSA2_SHARED_BIGM (default 1, 0 disables): decode steps of 9 to `max_rows` (default 192,
+// up to 512 with Active-128 extended graph slab) read each index page once per group of rows of
+// one slot, not once per row. The groups are a device input (LctxQueryGroups), so one captured
+// graph per row count serves every split of the rows between streams.
 inline bool csa2_shared_bigm_enabled() noexcept {
     const char* v = std::getenv("DS41_CSA2_SHARED_BIGM");
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
-inline constexpr bool csa2_shared_decode(bool enabled, bool prefill, int rows) noexcept {
-    return enabled && !prefill && rows > 8 && rows <= kDecodeGraphMaxM;
+inline constexpr bool csa2_shared_decode(bool enabled, bool prefill, int rows,
+                                         int max_rows = kDecodeGraphMaxM) noexcept {
+    const int cap = (max_rows > kActiveGraphMaxM) ? kActiveGraphMaxM : max_rows;
+    return enabled && !prefill && rows > 8 && rows <= cap;
 }
 
 inline constexpr bool csa2_cert_layer(int layer) noexcept {
@@ -418,7 +463,8 @@ inline int plan_proportional_group_ctas(
 }
 
 // The workspace holds 16 or 32 rows, or a whole smaller batch.
-inline constexpr int kLctxMaxTiles = kDecodeGraphMaxM / 16;
+inline constexpr int kLctxMaxTiles            = kDecodeGraphMaxM / 16; // 12 tiles for M <= 192
+inline constexpr int kActiveGraphLctxMaxTiles = kActiveGraphMaxM / 16; // 32 tiles for M <= 512
 
 // Tiles start at fixed rows, so their launches depend on the row count and never on the slots.
 template<class Visit>
@@ -440,16 +486,21 @@ inline int lctx_group_tiles(int rows, int capacity) noexcept {
 // When `positions` is non-null, also computes the proportional 96-CTA dispatch table per tile.
 inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
                                   LctxQueryGroups* out, int max_tiles,
+                                  int begin = 0, int end = INT32_MAX,
                                   const int32_t* positions = nullptr) noexcept {
     const int tiles = lctx_group_tiles(rows, capacity);
     if (!slots || !out || tiles > max_tiles) return 0;
     for_each_lctx_group_tile(rows, capacity, [&](int tile, int first, int n) {
         LctxQueryGroups groups{};
-        compute_lctx_slot_runs(slots + first, n, [&](int start, int length) {
-            for (int i = 0; i < length; i += LctxQueryGroups::max_width)
-                groups.first[groups.count++] = static_cast<uint8_t>(start + i);
-        });
-        groups.first[groups.count] = static_cast<uint8_t>(n);
+        // Split only at slot boundaries, keeping each original group intact.
+        const int slice_lo = std::max(begin - first, 0), slice_hi = std::min(end - first, n);
+        if (slice_lo < slice_hi) {
+            compute_lctx_slot_runs(slots + first + slice_lo, slice_hi - slice_lo, [&](int start, int length) {
+                for (int i = 0; i < length; i += LctxQueryGroups::max_width)
+                    groups.first[groups.count++] = static_cast<uint8_t>(slice_lo + start + i);
+            });
+            groups.first[groups.count] = static_cast<uint8_t>(slice_hi);
+        }
         if (positions != nullptr && groups.count > 0) {
             uint64_t weights[LctxQueryGroups::max_rows]{};
             int min_splits[LctxQueryGroups::max_rows]{};
@@ -480,6 +531,108 @@ inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
         out[tile] = groups;
     });
     return tiles;
+}
+
+inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
+                                  LctxQueryGroups* out, int max_tiles,
+                                  const int32_t* positions) noexcept {
+    return pack_lctx_query_groups(slots, rows, capacity, out, max_tiles, 0, INT32_MAX, positions);
+}
+
+// Each rank searches a contiguous range of whole slot runs. Only the logical
+// key lists travel. The owner keeps its own layer 20 blocks for later layers.
+// Default ON for resident multi-rank clusters (W in {3, 4}), OFF for W < 3; explicit "0"/"1" overrides.
+inline bool idx_split_enabled(int world_size = kWorldSize) noexcept {
+    const char* v = std::getenv("DS41_IDX_SPLIT");
+    if (!v || !*v) return world_size == 3 || world_size == kWorldSize;
+    return v[0] == '1' && v[1] == '\0';
+}
+
+// Startup agreement transport flag bits for DS41_IDX_SPLIT (bits 52 and 53).
+// 0 when requested == false && ready == false so default-off digest is unchanged.
+inline constexpr uint64_t idx_split_startup_flags(bool requested, bool ready) noexcept {
+    return (requested ? (1ULL << 52) : 0ULL) | (ready ? (1ULL << 53) : 0ULL);
+}
+
+struct IdxSplit {
+    static constexpr int words = kIndexTopK + 4; // count and padding to 16 bytes
+    static constexpr int min_rows = 9, max_rows = 64;
+    static constexpr int min_ctx = 65536;
+    static constexpr uint8_t graph_bit = 8u;
+    // In split steps only the first max_rows positions can be live. The rest
+    // of the same slab carries masked positions and the replay-time cuts.
+    static constexpr int masked = max_rows, cuts = masked + max_rows;
+    static_assert(cuts + kWorldSize + 1 <= kDecodeGraphMaxM);
+    int total = 0, world = 0, rank = 0;
+    int32_t bounds[kWorldSize + 1]{};
+    bool active = false;
+    constexpr int cap() const noexcept { return (total + 1) / 2; }
+    constexpr size_t bytes() const noexcept { return size_t(cap()) * words * sizeof(int32_t); }
+    constexpr int work_rows() const noexcept { return active ? (total + world - 1) / world : 0; }
+
+    void stage(int32_t* positions) const noexcept {
+        for (int i = 0; i < total; ++i)
+            positions[masked + i] = i >= bounds[rank] && i < bounds[rank + 1] ? positions[i] : 0;
+        std::copy_n(bounds, world + 1, positions + cuts);
+    }
+};
+
+// One history read per run plus selection work per row. Integer costs keep
+// the decision independent of rank and of floating point compilation flags.
+inline constexpr int64_t idx_split_cost(int len, int rows) noexcept { return int64_t(len) * (4 + rows); }
+
+inline IdxSplit plan_idx_split(const int32_t* slots, const int32_t* positions, int M, int world, int rank) noexcept {
+    if (world < 2 || world > kWorldSize || rank < 0 || rank >= world || !slots || !positions ||
+        M < IdxSplit::min_rows || M > IdxSplit::max_rows) return {};
+    IdxSplit plan{};
+    plan.total = M;
+    plan.world = world;
+    plan.rank = rank;
+    int first[IdxSplit::max_rows + 1];
+    int32_t run_slot[IdxSplit::max_rows];
+    int64_t prefix[IdxSplit::max_rows + 1]{};
+    int n = 0, longest = 0;
+    bool apart = false; // rows of one request split into non-adjacent runs: refuse rather than double-read history
+    compute_lctx_slot_runs(slots, M, [&](int start, int rows) {
+        int len = 0;
+        for (int i = start; i < start + rows; ++i) len = std::max(len, positions[i] + 1);
+        for (int i = 0; i < n; ++i) apart = apart || run_slot[i] == slots[start];
+        run_slot[n] = slots[start];
+        longest = std::max(longest, len);
+        first[n] = start;
+        prefix[n + 1] = prefix[n] + idx_split_cost(len, rows);
+        ++n;
+    });
+    first[n] = M;
+    if (n < 2 || apart || longest < IdxSplit::min_ctx) return {};
+
+    // Minimize the slowest rank subject to a fixed packet size per graph.
+    constexpr int64_t inf = std::numeric_limits<int64_t>::max();
+    int64_t best[kWorldSize + 1][IdxSplit::max_rows + 1];
+    int cut[kWorldSize + 1][IdxSplit::max_rows + 1];
+    std::fill_n(best[0], n + 1, inf);
+    best[0][0] = 0;
+    for (int k = 1; k <= world; ++k) {
+        for (int i = 0; i <= n; ++i) {
+            best[k][i] = inf;
+            for (int j = 0; j <= i; ++j) {
+                if (first[i] - first[j] > plan.cap()) continue;
+                const auto v = std::max(best[k - 1][j], prefix[i] - prefix[j]);
+                if (v < best[k][i]) { best[k][i] = v; cut[k][i] = j; }
+            }
+        }
+    }
+    // Skip skewed batches. Save at least a quarter of the work and the
+    // estimated cost of one long row before paying for the exchange.
+    if (best[world][n] == inf ||
+        prefix[n] - best[world][n] < std::max((prefix[n] + 3) / 4, idx_split_cost(IdxSplit::min_ctx, 1))) return {};
+    plan.bounds[world] = M;
+    for (int k = world; k > 0; --k) {
+        n = cut[k][n];
+        plan.bounds[k - 1] = first[n];
+    }
+    plan.active = true;
+    return plan;
 }
 
 // Queries per CTA of the score kernel variant that fits a group.
@@ -552,6 +705,17 @@ inline constexpr DecodeSlotLayout decode_slot_layout(int M, bool all_same_slot, 
     return layout;
 }
 
+// Row-first (M_FIRST=true) grid for wide sharded target wq_b+RoPE P12 (M=65..128):
+// swaps grid (N/16, my, 1) -> (my, N/16, 1) so the two row tiles of each 16-column weight panel
+// execute back-to-back in grid order, preserving exact CTA-to-output bijection (0-ULP identical Q).
+// Scoped strictly to raw sharded target Qb (N=8192, K=1280, my>=2, M<=128, non-SP, non-prefill).
+inline constexpr bool use_sharded_qb_m_first(
+    int M, int N, int K, bool sp_active, bool force_prefill_kernels, int qtail_heads = 0
+) noexcept {
+    return !sp_active && !force_prefill_kernels && qtail_heads == 0 &&
+           M > 64 && M <= 128 && N == 8192 && K == 1280;
+}
+
 struct DecodeGraphKey {
     int32_t  M                  = 0;
     uint8_t  short_ctx          = 0;
@@ -563,11 +727,12 @@ struct DecodeGraphKey {
     uint8_t  keep_full_logits   = 0; // 1 => full BF16 LM head into d_logits_local_ (verify=block)
     uint8_t  skip_target_sample = 0; // 1 => skip redundant target argmax when keep_full_logits=1
     uint8_t  segment            = 0; // 0=full, 1=SegA(embed+L0), 2=SegB(L1..L13), 3=SegC(L14..L39+head)
-    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles, bit3=ratio2 >16384 keys
+    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles, bit3=split history, bit4=ratio2 >16384 keys
     uint8_t  mixed_slots        = 0; // 1 => ungrouped long-context tiles, one query per CTA
     uint8_t  short_idx_skip     = 0; // bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
     uint8_t  glp_active         = 0; // Per-step GLP active bit (0 = unsteered stock, 1 = steered GLP)
     uint8_t  router_guesses     = 0; // 1 => with the kernels that guess the next experts (ds41::router_pred::GuessSwitch)
+    uint8_t  qb_m_first         = 0; // 1 => row-first (M_FIRST=true) grid for wide sharded target wq_b+RoPE (M=65..128)
     uint64_t generation         = 0;
 
     bool operator==(const DecodeGraphKey& o) const noexcept {
@@ -586,6 +751,7 @@ struct DecodeGraphKey {
                mixed_slots == o.mixed_slots &&
                glp_active == o.glp_active &&
                router_guesses == o.router_guesses &&
+               qb_m_first == o.qb_m_first &&
                generation == o.generation;
     }
 };
@@ -612,7 +778,8 @@ struct DecodeGraphKeyHash {
             (static_cast<uint64_t>(k.longctx_flags)      << 40) |
             (static_cast<uint64_t>(k.mixed_slots)        << 48) |
             (static_cast<uint64_t>(k.glp_active)         << 56) |
-            (static_cast<uint64_t>(k.router_guesses)     << 57);
+            (static_cast<uint64_t>(k.router_guesses)     << 57) |
+            (static_cast<uint64_t>(k.qb_m_first)         << 58);
         mix(bits);
         mix(k.generation);
         return static_cast<size_t>(h);
@@ -631,7 +798,7 @@ inline DecodeGraphKey make_decode_graph_segment_key(
     const uint8_t attn_split_bits = static_cast<uint8_t>(base_key.short_idx_skip & 0x30u);
     if (segment == kDecodeGraphSegmentA) {
         k.mixed_slots        = 0u; // No CSA2 indexers in segment A.
-        k.longctx_flags     &= static_cast<uint8_t>(~0x08u); // SegA (embed + L0) has no ratio-2 indexer
+        k.longctx_flags     &= static_cast<uint8_t>(~0x10u); // SegA (embed + L0) has no ratio-2 indexer
         k.engram_mask        = 0u;
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;
@@ -887,6 +1054,7 @@ struct DecodeGraphGateInput {
     bool   keep_full_logits      = false;
     bool   skip_target_sample    = false;
     bool   graph_disabled_fault  = false;
+    bool   allow_extended_graph  = false; // opt-in Active-128 M = 193..512 TP4 BINV ordinary decode graph
 };
 
 // P1-2: Explicit 3-state Engram fetch contract so active-layer NVMe/RoCE/CUDA
@@ -1066,9 +1234,10 @@ inline constexpr bool engram_caller_is_unsplit(const SpEngramRows& layout, int m
 }
 
 // Row counts at which boot runs `engram.wkv` through cuBLASLt once: the quarters of a full 16K chunk
-// (2,304 and 1,792), the cap of the fixed grid (2,048), and quarters of chunks of 4.6K to 11.5K rows.
-// Other row counts occur too (odd chunk tails, 4-gram dedup) and build their plan on first use.
-inline constexpr int kEngramWkvWarmRows[] = {1152, 1280, 1440, 1536, 1792, 2048, 2304};
+// (2,304 and 1,792), Mode-1 8K half-A (1,408), the cap of the fixed grid (2,048), and quarters of
+// chunks of 4.6K to 11.5K rows. Other row counts occur too (odd chunk tails, 4-gram dedup) and
+// build their plan on first use.
+inline constexpr int kEngramWkvWarmRows[] = {1152, 1280, 1408, 1440, 1536, 1792, 2048, 2304};
 
 // Three ranks: every row count of full 16K and 8K chunks, whole (1,821 and 1,366) and split in two halves
 // (1,536 and 1,195, 1,408 and 1,324). The smaller number next to each is the end of a share, or of the
@@ -1094,7 +1263,15 @@ struct DecodeGraphGate {
         if (in.is_prefill) return false;
         if (in.profile_step) return false;
         if (in.has_custom_init_state || !in.run_embed || in.has_host_diag_outputs) return false;
-        if (in.M <= 0 || in.M > kDecodeGraphMaxM || in.M > in.max_m) return false;
+        const int cap = in.allow_extended_graph
+            ? std::min(in.max_m, kActiveGraphMaxM)
+            : std::min(in.max_m, kDecodeGraphMaxM);
+        if (in.M <= 0 || in.M > cap) return false;
+        if (in.M > kDecodeGraphMaxM) {
+            if (!in.allow_extended_graph) return false;
+            if (in.world_size != kWorldSize) return false;
+            if (in.keep_full_logits || in.skip_target_sample) return false;
+        }
         if (in.world_size > 1) {
             if (!in.ring_direct_active) return false;
             const size_t ar_elems = static_cast<size_t>(in.M) * in.hidden_size;
@@ -1160,18 +1337,22 @@ struct DecodeGraphGate {
 };
 
 struct DecodeGraphCacheStats {
-    uint64_t hits               = 0;
-    uint64_t captures           = 0;
-    uint64_t eager_fallbacks    = 0; // segment launches that ran eager (miss/warmup/disabled)
-    uint64_t capture_failures   = 0;
-    uint64_t backoff_suppressed = 0; // W4: capture misses deferred by exponential retry backoff
-    uint64_t backoff_recoveries = 0; // W4: previously failed keys that subsequently captured cleanly
-    uint64_t evictions          = 0;
-    uint64_t invalidations      = 0;
-    uint64_t generation         = 1;
-    size_t   cached_entries     = 0;
-    size_t   backoff_keys       = 0;
-    bool     disabled_on_err    = false;
+    uint64_t hits                 = 0;
+    uint64_t seam_hits            = 0; // Y3: O(1) pre-armed per-M verify segment hits
+    uint64_t captures             = 0;
+    uint64_t eager_fallbacks      = 0; // segment launches that ran eager (miss/warmup/disabled)
+    uint64_t capture_failures     = 0;
+    uint64_t backoff_suppressed   = 0; // W4: capture misses deferred by exponential retry backoff
+    uint64_t backoff_recoveries   = 0; // W4: previously failed keys that subsequently captured cleanly
+    uint64_t evictions            = 0;
+    uint64_t large_evictions      = 0; // evictions in the separate M > 192 large-exec partition
+    uint64_t invalidations        = 0;
+    uint64_t generation           = 1;
+    size_t   cached_entries           = 0; // total cached execs (legacy M<=192 + extended M>192)
+    size_t   large_cached_entries     = 0; // cached execs in the separate M > 192 partition
+    size_t   c16_intermediate_entries = 0; // cached execs in the bounded C=16 intermediate tier (M in {52..120})
+    size_t   backoff_keys             = 0;
+    bool     disabled_on_err      = false;
 };
 
 // ============================================================================
@@ -1202,18 +1383,26 @@ public:
     // 192 default capacity (64 split shapes x 3 Engram-split segments)
     // and >= 3 warmup hits for non-canonical drain shapes so transient drain shapes
     // never capture or pollute LRU!
-    static constexpr size_t   kDefaultMaxEntries              = 192u;
-    static constexpr uint32_t kNonCanonicalWarmupHits         = 3u;
-    static constexpr uint64_t kMaxConsecutiveFailures         = 2u; // Legacy 0-arg overload
+    // Extended M = 193..512 graphs live in a separate bounded 24-entry partition
+    // (8 complete 3-segment shapes in one regime) so they NEVER evict M <= 192 execs.
+    static constexpr size_t   kDefaultMaxEntries               = 192u;
+    static constexpr size_t   kMaxC16IntermediateEntries       = 48u; // <=25% of 192 (16 (M,regime) x 3 segments), 0 peak RAM growth
+    static constexpr size_t   kDefaultMaxLargeEntries          = 24u;
+    static constexpr uint32_t kNonCanonicalWarmupHits          = 3u;
+    static constexpr uint64_t kMaxConsecutiveFailures          = 2u; // Legacy 0-arg overload
     static constexpr uint64_t kMaxResilientConsecutiveFailures = 8u; // W4 per-key resilient cap
 
     explicit DecodeGraphCacheT(
         DestroyFn destroy_fn = DestroyFn{},
         size_t max_entries = kDefaultMaxEntries,
-        bool strict_buckets = false
+        bool strict_buckets = false,
+        size_t max_large_entries = kDefaultMaxLargeEntries,
+        int max_capture_m = kDecodeGraphMaxM
     )
         : destroy_fn_(destroy_fn),
           max_entries_(std::max<size_t>(1u, max_entries)),
+          max_large_entries_(std::max<size_t>(1u, max_large_entries)),
+          max_capture_m_(std::clamp(max_capture_m, kDecodeGraphMaxM, kActiveGraphMaxM)),
           strict_buckets_(strict_buckets) {}
 
     ~DecodeGraphCacheT() {
@@ -1225,6 +1414,12 @@ public:
 
     void set_strict_buckets(bool strict) noexcept { strict_buckets_ = strict; }
     bool strict_buckets() const noexcept { return strict_buckets_; }
+    void set_max_capture_m(int cap) noexcept {
+        max_capture_m_ = std::clamp(cap, kDecodeGraphMaxM, kActiveGraphMaxM);
+    }
+    int max_capture_m() const noexcept { return max_capture_m_; }
+    void set_max_large_entries(size_t n) noexcept { max_large_entries_ = std::max<size_t>(1u, n); }
+    size_t max_large_entries() const noexcept { return max_large_entries_; }
     uint64_t generation() const noexcept { return generation_; }
     bool is_disabled_by_error() const noexcept { return disabled_on_err_; }
     uint64_t backoff_step() const noexcept { return backoff_step_; }
@@ -1245,12 +1440,108 @@ public:
         return it->second.retry_after_step - backoff_step_;
     }
 
+    static constexpr int      kSeamHotMaxM                     = 16;
+    static constexpr int      kSeamHotLanes                    = 2;  // lane 0: spec no-fork (1), lane 1: active fork (2)
+    static constexpr size_t   kSeamHotSlots                    = static_cast<size_t>(kSeamHotMaxM * kSeamHotLanes);
+
+    struct PreArmedBundle {
+        int      slot_idx = -1;
+        uint64_t epoch    = 0u;
+        bool valid() const noexcept { return slot_idx >= 0 && epoch != 0u; }
+    };
+
+    // O(1) per-M pre-arm probe at step entry (before SegA launches).
+    // Returns a valid PreArmedBundle iff this (M <= 16, spec-snapshot lane) slot
+    // already holds live cached segment handles for the exact base_key and current epoch.
+    PreArmedBundle prearm_step(const DecodeGraphKey& base_key) const noexcept {
+        if (disabled_on_err_) return {};
+        const int idx = seam_slot_index(base_key);
+        if (idx < 0) return {};
+        const SeamHotSlot& slot = seam_slots_[static_cast<size_t>(idx)];
+        if (slot.epoch != seam_epoch_) return {};
+        const DecodeGraphKey norm = normalize_seam_base_key(base_key);
+        if (!(slot.base_key == norm)) return {};
+        return PreArmedBundle{idx, seam_epoch_};
+    }
+
+    // O(1) direct segment lookup on a pre-armed bundle (zero hash, zero unordered_map probe).
+    // Updates hits_ and entry->last_use_tick identically to find().
+    bool find_prearmed(
+        const PreArmedBundle& bundle,
+        uint8_t segment,
+        uint8_t engram_bits,
+        ExecHandle& out_exec
+    ) noexcept {
+        if (disabled_on_err_ || !bundle.valid() || bundle.epoch != seam_epoch_) return false;
+        const SeamHotSlot& slot = seam_slots_[static_cast<size_t>(bundle.slot_idx)];
+        if (slot.epoch != seam_epoch_) return false;
+        const SeamSegRef* ref = nullptr;
+        uint8_t want_mask = 0u;
+        switch (segment) {
+            case kDecodeGraphSegmentA:
+                ref = &slot.seg_a;
+                want_mask = 0u;
+                break;
+            case kDecodeGraphSegmentB:
+                ref = &slot.seg_b;
+                want_mask = static_cast<uint8_t>(engram_bits & 0x21u);
+                break;
+            case kDecodeGraphSegmentC:
+                ref = &slot.seg_c;
+                want_mask = static_cast<uint8_t>(engram_bits & 0x42u);
+                break;
+            case kDecodeGraphSegmentFull:
+                ref = &slot.seg_full;
+                want_mask = engram_bits;
+                break;
+            default:
+                return false;
+        }
+        if (!ref->valid || ref->entry == nullptr || ref->engram_mask != want_mask) return false;
+        ref->entry->last_use_tick = ++lru_tick_;
+        ++hits_;
+        ++seam_hits_;
+        out_exec = ref->entry->exec;
+        return true;
+    }
+
+    // Arms (or refreshes) one segment handle in the pre-armed per-M table after a
+    // regular find() hit or fresh insert(). Returns the live bundle for subsequent segments.
+    PreArmedBundle arm_segment(
+        const DecodeGraphKey& base_key,
+        uint8_t segment,
+        const DecodeGraphKey& seg_key
+    ) noexcept {
+        if (disabled_on_err_) return {};
+        const int idx = seam_slot_index(base_key);
+        if (idx < 0 || seg_key.M > kDecodeGraphMaxM) return {};
+        auto it = entries_.find(seg_key);
+        if (it == entries_.end()) return {};
+        const DecodeGraphKey norm = normalize_seam_base_key(base_key);
+        SeamHotSlot& slot = seam_slots_[static_cast<size_t>(idx)];
+        if (slot.epoch != seam_epoch_ || !(slot.base_key == norm)) {
+            slot = SeamHotSlot{};
+            slot.base_key = norm;
+            slot.epoch = seam_epoch_;
+        }
+        const SeamSegRef ref{&it->second, seg_key.engram_mask, true};
+        switch (segment) {
+            case kDecodeGraphSegmentA:    slot.seg_a    = ref; break;
+            case kDecodeGraphSegmentB:    slot.seg_b    = ref; break;
+            case kDecodeGraphSegmentC:    slot.seg_c    = ref; break;
+            case kDecodeGraphSegmentFull: slot.seg_full = ref; break;
+            default: return {};
+        }
+        return PreArmedBundle{idx, seam_epoch_};
+    }
+
     // Lookup existing instantiated graph; returns true and populates `out_exec` on hit.
     // Note: already-captured graphs ALWAYS stay alive and replaying even while another
     // key is in capture-retry backoff (TensorFold #11378).
     bool find(const DecodeGraphKey& key, ExecHandle& out_exec) noexcept {
-        auto it = entries_.find(key);
-        if (it == entries_.end()) return false;
+        auto& map = (key.M > kDecodeGraphMaxM) ? large_entries_ : entries_;
+        auto it = map.find(key);
+        if (it == map.end()) return false;
         it->second.last_use_tick = ++lru_tick_;
         ++hits_;
         out_exec = it->second.exec;
@@ -1261,51 +1552,106 @@ public:
     // Admit the dense speculative working set without changing any KV rows.
     // 48 shapes x 3 segments fit in 192 entries for a fixed context regime.
     static bool hot_bucket(const DecodeGraphKey& key) noexcept {
+        if (key.M > kDecodeGraphMaxM) {
+            return is_priority_extended_decode_bucket(key.M);
+        }
         return is_canonical_decode_bucket(key.M) ||
                (Admission == DecodeAdmission::Speculative && key.has_spec_snapshot != 0 &&
                 key.M >= 9 && key.M <= 48);
     }
 
+    // Bounded capacity for the optional C=16 intermediate tier ({52,60,72,88,104,112,120})
+    // inside `entries_`: at most 25% of `max_entries_` (48 at default 192), never raising peak
+    // graph count above `max_entries_` and disabled on tiny test caches (< 8 entries).
+    size_t c16_intermediate_cap() const noexcept {
+        return (max_entries_ >= 8u)
+            ? std::min<size_t>(kMaxC16IntermediateEntries, max_entries_ / 4u)
+            : 0u;
+    }
+
     bool should_capture_on_miss(const DecodeGraphKey& key) {
         if (disabled_on_err_) return false;
-        if (key.M <= 0 || key.M > kDecodeGraphMaxM) return false;
+        if (key.M <= 0 || key.M > max_capture_m_) return false;
         if (key.generation != generation_) return false;
         auto bit = key_backoff_.find(key);
         if (bit != key_backoff_.end() && backoff_step_ < bit->second.retry_after_step) {
             ++backoff_suppressed_;
             return false;
         }
+        if (key.M > kDecodeGraphMaxM) {
+            if (strict_buckets_) return is_extended_decode_bucket(key.M);
+            if (is_priority_extended_decode_bucket(key.M)) return true;
+            if (non_canon_seen_.size() >= max_entries_ + max_large_entries_ &&
+                non_canon_seen_.find(key) == non_canon_seen_.end()) {
+                non_canon_seen_.clear();
+            }
+            const uint32_t cnt = ++non_canon_seen_[key];
+            return cnt >= kNonCanonicalWarmupHits;
+        }
         if (strict_buckets_) return is_canonical_decode_bucket(key.M);
-        if (hot_bucket(key)) return true;
+        const EntryTier tier = classify_small_entry_tier(key);
+        if (tier == EntryTier::Hot) return true;
+        if (tier == EntryTier::C16Intermediate && c16_intermediate_cap() > 0u) {
+            // Never evict another workload's Hot/canonical working set, and require room
+            // for a full 3-segment Engram shape so 190..191 Hot entries cannot thrash A/B/C.
+            const size_t non_hot_headroom =
+                max_entries_ - tier_counts_[static_cast<size_t>(EntryTier::Hot)];
+            if (non_hot_headroom < 3u) {
+                return false;
+            }
+            return true;
+        }
         const uint32_t cnt = ++non_canon_seen_[key];
         return cnt >= kNonCanonicalWarmupHits;
     }
 
-    // Inserts a newly instantiated graph executive, evicting LRU (non-canonical first) if full.
+    // Inserts a newly instantiated graph executive, evicting LRU (NonHot first, C16Intermediate
+    // second, Hot/canonical last) within its own partition so M > 192 graphs NEVER evict M <= 192
+    // hot graphs and C=16 intermediate buckets stay bounded to `c16_intermediate_cap()`.
     void insert(const DecodeGraphKey& key, ExecHandle exec) {
         auto bit = key_backoff_.find(key);
         if (bit != key_backoff_.end()) {
             key_backoff_.erase(bit);
             ++backoff_recoveries_;
         }
-        auto it = entries_.find(key);
-        if (it != entries_.end()) {
+        const bool is_large = (key.M > kDecodeGraphMaxM);
+        auto& map = is_large ? large_entries_ : entries_;
+        const size_t cap = is_large ? max_large_entries_ : max_entries_;
+        const EntryTier tier = is_large
+            ? (hot_bucket(key) ? EntryTier::Hot : EntryTier::NonHot)
+            : classify_small_entry_tier(key);
+        auto it = map.find(key);
+        if (it != map.end()) {
+            if (!is_large) bump_seam_epoch();
             destroy_fn_(it->second.exec);
+            if (!is_large && it->second.tier != tier) {
+                --tier_counts_[static_cast<size_t>(it->second.tier)];
+                ++tier_counts_[static_cast<size_t>(tier)];
+            }
             it->second.exec = exec;
             it->second.last_use_tick = ++lru_tick_;
+            it->second.tier = tier;
             ++captures_;
             consecutive_failures_ = 0u;
             consecutive_key_failures_ = 0u;
             return;
         }
-        if (entries_.size() >= max_entries_) {
-            evict_one();
+        if (!is_large && tier == EntryTier::C16Intermediate) {
+            const size_t inter_cap = c16_intermediate_cap();
+            if (inter_cap > 0u &&
+                tier_counts_[static_cast<size_t>(EntryTier::C16Intermediate)] >= inter_cap) {
+                evict_oldest_in_tier(map, EntryTier::C16Intermediate, false);
+            }
+        }
+        if (map.size() >= cap) {
+            evict_one_from(map, is_large);
         }
         Entry e{};
         e.exec = exec;
         e.last_use_tick = ++lru_tick_;
-        e.canonical = hot_bucket(key);
-        entries_.emplace(key, e);
+        e.tier = tier;
+        map.emplace(key, e);
+        if (!is_large) ++tier_counts_[static_cast<size_t>(tier)];
         ++captures_;
         consecutive_failures_ = 0u;
         consecutive_key_failures_ = 0u;
@@ -1357,27 +1703,86 @@ public:
 
     DecodeGraphCacheStats stats() const noexcept {
         DecodeGraphCacheStats s{};
-        s.hits               = hits_;
-        s.captures           = captures_;
-        s.eager_fallbacks    = eager_fallbacks_;
-        s.capture_failures   = capture_failures_;
-        s.backoff_suppressed = backoff_suppressed_;
-        s.backoff_recoveries = backoff_recoveries_;
-        s.evictions          = evictions_;
-        s.invalidations      = invalidations_;
-        s.generation         = generation_;
-        s.cached_entries     = entries_.size();
-        s.backoff_keys       = key_backoff_.size();
-        s.disabled_on_err    = disabled_on_err_;
+        s.hits                 = hits_;
+        s.seam_hits            = seam_hits_;
+        s.captures             = captures_;
+        s.eager_fallbacks      = eager_fallbacks_;
+        s.capture_failures     = capture_failures_;
+        s.backoff_suppressed   = backoff_suppressed_;
+        s.backoff_recoveries   = backoff_recoveries_;
+        s.evictions            = evictions_;
+        s.large_evictions      = large_evictions_;
+        s.invalidations        = invalidations_;
+        s.generation           = generation_;
+        s.cached_entries           = entries_.size() + large_entries_.size();
+        s.large_cached_entries     = large_entries_.size();
+        s.c16_intermediate_entries = tier_counts_[static_cast<size_t>(EntryTier::C16Intermediate)];
+        s.backoff_keys             = key_backoff_.size();
+        s.disabled_on_err      = disabled_on_err_;
         return s;
     }
 
 private:
+    enum class EntryTier : uint8_t {
+        NonHot          = 0u,
+        C16Intermediate = 1u,
+        Hot             = 2u,
+    };
+
+    static EntryTier classify_small_entry_tier(const DecodeGraphKey& key) noexcept {
+        if (hot_bucket(key)) return EntryTier::Hot;
+        if (Admission == DecodeAdmission::Speculative &&
+            key.has_spec_snapshot != 0 &&
+            is_c16_intermediate_decode_bucket(key.M)) {
+            return EntryTier::C16Intermediate;
+        }
+        return EntryTier::NonHot;
+    }
+
     struct Entry {
         ExecHandle exec{};
         uint64_t   last_use_tick = 0;
-        bool       canonical     = false;
+        EntryTier  tier          = EntryTier::NonHot;
     };
+
+    struct SeamSegRef {
+        Entry*  entry       = nullptr;
+        uint8_t engram_mask = 0u;
+        bool    valid       = false;
+    };
+
+    struct SeamHotSlot {
+        DecodeGraphKey base_key{};
+        uint64_t       epoch = 0u;
+        SeamSegRef     seg_a{};
+        SeamSegRef     seg_b{};
+        SeamSegRef     seg_c{};
+        SeamSegRef     seg_full{};
+    };
+
+    static int seam_slot_index(const DecodeGraphKey& key) noexcept {
+        if (key.M < 1 || key.M > kSeamHotMaxM) return -1;
+        if (key.has_spec_snapshot != 1u && key.has_spec_snapshot != 2u) return -1;
+        const int lane = (key.has_spec_snapshot == 2u) ? 1 : 0;
+        return (key.M - 1) * kSeamHotLanes + lane;
+    }
+
+    static DecodeGraphKey normalize_seam_base_key(DecodeGraphKey k) noexcept {
+        k.segment     = kDecodeGraphSegmentFull;
+        k.engram_mask = 0u;
+        return k;
+    }
+
+    void reset_seam_slots() noexcept {
+        for (auto& s : seam_slots_) s = SeamHotSlot{};
+    }
+
+    void bump_seam_epoch() noexcept {
+        if (++seam_epoch_ == 0u) {
+            reset_seam_slots();
+            seam_epoch_ = 1u;
+        }
+    }
 
     struct KeyBackoffState {
         uint32_t failures         = 0u;
@@ -1385,55 +1790,75 @@ private:
     };
 
     void clear_entries() noexcept {
+        bump_seam_epoch();
+        reset_seam_slots();
         for (auto& kv : entries_) {
             destroy_fn_(kv.second.exec);
         }
         entries_.clear();
+        tier_counts_ = {0u, 0u, 0u};
+        for (auto& kv : large_entries_) {
+            destroy_fn_(kv.second.exec);
+        }
+        large_entries_.clear();
     }
 
-    void evict_one() noexcept {
-        if (entries_.empty()) return;
-        // Prefer evicting the oldest non-canonical entry first to protect canonical buckets!
-        auto victim = entries_.end();
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (!it->second.canonical) {
-                if (victim == entries_.end() || it->second.last_use_tick < victim->second.last_use_tick) {
+    using EntryMap = std::unordered_map<DecodeGraphKey, Entry, DecodeGraphKeyHash>;
+
+    bool evict_oldest_in_tier(EntryMap& map, EntryTier target_tier, bool is_large) noexcept {
+        auto victim = map.end();
+        for (auto it = map.begin(); it != map.end(); ++it) {
+            if (it->second.tier == target_tier) {
+                if (victim == map.end() || it->second.last_use_tick < victim->second.last_use_tick) {
                     victim = it;
                 }
             }
         }
-        if (victim == entries_.end()) {
-            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-                if (victim == entries_.end() || it->second.last_use_tick < victim->second.last_use_tick) {
-                    victim = it;
-                }
-            }
-        }
-        if (victim != entries_.end()) {
-            destroy_fn_(victim->second.exec);
-            entries_.erase(victim);
-            ++evictions_;
-        }
+        if (victim == map.end()) return false;
+        const EntryTier vtier = victim->second.tier;
+        if (!is_large) bump_seam_epoch();
+        destroy_fn_(victim->second.exec);
+        map.erase(victim);
+        if (!is_large) --tier_counts_[static_cast<size_t>(vtier)];
+        ++evictions_;
+        if (is_large) ++large_evictions_;
+        return true;
+    }
+
+    void evict_one_from(EntryMap& map, bool is_large) noexcept {
+        if (map.empty()) return;
+        // Evict NonHot drain shapes first, C16Intermediate second, and Hot/canonical last.
+        if (evict_oldest_in_tier(map, EntryTier::NonHot, is_large)) return;
+        if (!is_large && evict_oldest_in_tier(map, EntryTier::C16Intermediate, false)) return;
+        (void)evict_oldest_in_tier(map, EntryTier::Hot, is_large);
     }
 
     DestroyFn destroy_fn_{};
-    size_t    max_entries_ = kDefaultMaxEntries;
-    bool      strict_buckets_ = false;
+    size_t    max_entries_       = kDefaultMaxEntries;
+    size_t    max_large_entries_ = kDefaultMaxLargeEntries;
+    int       max_capture_m_     = kDecodeGraphMaxM;
+    bool      strict_buckets_    = false;
 
-    std::unordered_map<DecodeGraphKey, Entry, DecodeGraphKeyHash>           entries_;
+    EntryMap                                                                entries_;
+    EntryMap                                                                large_entries_;
+    std::array<size_t, 3>                                                   tier_counts_ = {0u, 0u, 0u};
     std::unordered_map<DecodeGraphKey, uint32_t, DecodeGraphKeyHash>        non_canon_seen_;
     std::unordered_map<DecodeGraphKey, KeyBackoffState, DecodeGraphKeyHash> key_backoff_;
 
+    std::array<SeamHotSlot, kSeamHotSlots>                                  seam_slots_{};
+    uint64_t seam_epoch_               = 1u;
     uint64_t generation_               = 1u;
     uint64_t lru_tick_                 = 0u;
     uint64_t backoff_step_             = 0u;
     uint64_t hits_                     = 0u;
+    uint64_t seam_hits_                = 0u;
     uint64_t captures_                 = 0u;
     uint64_t eager_fallbacks_          = 0u;
     uint64_t capture_failures_         = 0u;
     uint64_t backoff_suppressed_       = 0u;
     uint64_t backoff_recoveries_       = 0u;
     uint64_t evictions_                = 0u;
+    uint64_t large_evictions_          = 0u;
     uint64_t invalidations_            = 0u;
     uint64_t consecutive_failures_     = 0u;
     uint64_t consecutive_key_failures_ = 0u;

@@ -221,6 +221,90 @@ inline FilteredDraw settle_from_top(const RankedToken* top, int n, bool all, con
     return race.winner(kept);
 }
 
+// Exact order-preserving float <-> int32 bijection (-0.0f -> -1, +0.0f -> 0, finite floats in [least, most]).
+inline int32_t float_order_bits(float z) noexcept {
+    int32_t bits;
+    std::memcpy(&bits, &z, sizeof bits);
+    return bits ^ ((bits >> 31) & 0x7FFFFFFF);
+}
+
+inline float order_bits_to_float(int32_t o) noexcept {
+    const int32_t bits = o ^ ((o >> 31) & 0x7FFFFFFF);
+    float z;
+    std::memcpy(&z, &bits, sizeof z);
+    return z;
+}
+
+// Conservative float order lower bound for `race.ln_ratio(z, best) >= cutoff_ln`:
+// when this returns true, EVERY finite float `z` with `float_order_bits(z) < out_ord`
+// is mathematically guaranteed to satisfy `race.ln_ratio(z, best) < cutoff_ln`.
+inline bool compute_ln_ratio_lower_bound_ord(float best, double inv_temp, double cutoff_ln, int32_t& out_ord) noexcept {
+    if (cutoff_ln >= 0.0) {
+        // Only z == best can satisfy (z - best) * inv_temp >= 0. Handle -0.0f == +0.0f.
+        out_ord = float_order_bits(best == 0.0f ? -0.0f : best);
+        return true;
+    }
+    if (!std::isfinite(cutoff_ln) || !std::isfinite(inv_temp) || inv_temp <= 0.0) return false;
+    const double best_d = static_cast<double>(best);
+    const double delta_d = cutoff_ln / inv_temp;
+    const double req_d = best_d + delta_d * (1.0 + 1e-9) - 1e-12 * std::fabs(best_d) - 1e-30;
+    if (!std::isfinite(req_d) || req_d <= static_cast<double>(std::numeric_limits<float>::lowest())) return false;
+    float bound_f = static_cast<float>(req_d);
+    if (!std::isfinite(bound_f)) return false;
+    bound_f = std::nextafter(std::nextafter(bound_f, -std::numeric_limits<float>::infinity()),
+                             -std::numeric_limits<float>::infinity());
+    if (!std::isfinite(bound_f)) return false;
+    if (bound_f == 0.0f) bound_f = -0.0f;
+    out_ord = float_order_bits(bound_f);
+    return true;
+}
+
+// Exact O(M) in-place weighted quickselect for the top_p prefix (`ahead < border` under `ranks_ahead`).
+// Avoids O(M log M) full sorting when M is large (e.g. top_p = 0.999999) with zero heap allocations
+// and bit-exact uint64_t integer mass summation.
+inline void select_top_p_prefix(std::vector<RankedToken>& tokens, uint64_t border) noexcept {
+    if (border == 0u) {
+        tokens.clear();
+        return;
+    }
+    size_t lo = 0u, hi = tokens.size();
+    uint64_t ahead = 0u;
+    while (hi - lo > 64u) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        const size_t last = hi - 1u;
+        // Median-of-3 pivot placement into tokens[last]
+        if (ranks_ahead(tokens[mid], tokens[lo])) std::swap(tokens[lo], tokens[mid]);
+        if (ranks_ahead(tokens[last], tokens[lo])) std::swap(tokens[lo], tokens[last]);
+        if (ranks_ahead(tokens[mid], tokens[last])) std::swap(tokens[mid], tokens[last]);
+        const RankedToken piv = tokens[last];
+
+        size_t p = lo;
+        uint64_t left_mass = 0u;
+        for (size_t i = lo; i < last; ++i) {
+            if (ranks_ahead(tokens[i], piv)) {
+                left_mass += tokens[i].mass;
+                if (i != p) std::swap(tokens[i], tokens[p]);
+                ++p;
+            }
+        }
+        std::swap(tokens[p], tokens[last]);
+        if (ahead + left_mass >= border) {
+            hi = p;
+        } else {
+            ahead += left_mass + tokens[p].mass;
+            lo = p + 1u;
+            if (ahead >= border) {
+                tokens.resize(lo);
+                return;
+            }
+        }
+    }
+    std::sort(tokens.begin() + static_cast<ptrdiff_t>(lo), tokens.begin() + static_cast<ptrdiff_t>(hi), ranks_ahead);
+    size_t n = lo;
+    for (; n < hi && ahead < border; ++n) ahead += tokens[n].mass;
+    tokens.resize(n);
+}
+
 // Leaves of `tokens` (all allowed ones of a row, in any order) those that the filters keep.
 inline void filter_tokens(std::vector<RankedToken>& tokens, const TokenRace& race, const TokenFilter& f) {
     if (f.top_k > 0 && static_cast<size_t>(f.top_k) < tokens.size()) {
@@ -228,27 +312,52 @@ inline void filter_tokens(std::vector<RankedToken>& tokens, const TokenRace& rac
         tokens.resize(static_cast<size_t>(f.top_k));
     }
     if (tokens.empty() || (f.top_p >= 1.0f && f.min_p <= 0.0f)) return;
-    const float best = std::min_element(tokens.begin(), tokens.end(), ranks_ahead)->logit;
+    float best = tokens[0].logit;
+    for (size_t i = 1u; i < tokens.size(); ++i) {
+        if (tokens[i].logit > best) best = tokens[i].logit;
+    }
     const double floor = f.floor();
-    uint64_t total = 0;
-    size_t n = 0;
+    if (f.top_p >= 1.0f) {
+        // min_p-only: zero std::exp() calls needed.
+        size_t n = 0u;
+        for (const RankedToken& t : tokens) {
+            if (race.ln_ratio(t.logit, best) >= floor) tokens[n++] = t;
+        }
+        tokens.resize(n);
+        return;
+    }
+    // For any ln_ratio < -32.5, exp(ln_ratio) * 2^45 < 0.2703 < 0.5 -> exact token_mass == 0,
+    // and since border < total for every top_p < 1.0f, zero-mass tail tokens can never be kept.
+    constexpr double kZeroMassLn = -32.5;
+    const double cutoff_ln = std::max(floor, kZeroMassLn);
+    const uint64_t b0 = f.border(1ULL << 45);
+    const uint64_t small_lb =
+        (b0 > 0u && b0 < (1ULL << 45)) ? (((1ULL << 45) - b0) / static_cast<uint64_t>(tokens.size())) : 0u;
+    uint64_t total = 0u;
+    size_t n_pos = 0u;
+    size_t n = 0u;
     for (const RankedToken& t : tokens) {
         const double ln_ratio = race.ln_ratio(t.logit, best);
-        if (ln_ratio < floor) continue;
-        tokens[n] = {t.logit, t.id, token_mass(ln_ratio)};
-        total += tokens[n++].mass;
+        if (ln_ratio < cutoff_ln) continue;
+        const uint64_t m = token_mass(ln_ratio);
+        total += m;
+        if (m > 0u) ++n_pos;
+        if (m >= small_lb) tokens[n++] = {t.logit, t.id, m};
     }
     tokens.resize(n);
-    if (f.top_p >= 1.0f) return;
-    // From a token of mass < small to the end stand at most n * small <= total - border, so at least the border stands ahead of
-    // it, and it is out. Only the few others need to be sorted. (Not <=: the last digit of exp() need not follow the order.)
     const uint64_t border = f.border(total);
-    const uint64_t small  = (total - border) / n;
-    tokens.erase(std::remove_if(tokens.begin(), tokens.end(), [&](const RankedToken& t) { return t.mass < small; }), tokens.end());
-    std::sort(tokens.begin(), tokens.end(), ranks_ahead);
-    uint64_t ahead = 0;
-    for (n = 0; n < tokens.size() && ahead < border; ++n) ahead += tokens[n].mass;
-    tokens.resize(n);
+    if (border == 0u || n_pos == 0u) {
+        tokens.clear();
+        return;
+    }
+    // From a token of mass < small to the end stand at most (n_pos - 1) * small < total - border, so at least the border stands
+    // ahead of it, and it is out. (Not <=: the last digit of exp() need not follow the order.)
+    const uint64_t small = (total - border) / n_pos;
+    if (small > small_lb) {
+        tokens.erase(std::remove_if(tokens.begin(), tokens.end(), [&](const RankedToken& t) { return t.mass < small; }),
+                     tokens.end());
+    }
+    select_top_p_prefix(tokens, border);
 }
 
 inline FilteredDraw filtered_winner(std::vector<RankedToken>& tokens, const TokenRace& race, const TokenFilter& f,
@@ -260,14 +369,203 @@ inline FilteredDraw filtered_winner(std::vector<RankedToken>& tokens, const Toke
 
 // The exact way, from all logits of the row. `allowed`: bit mask of a grammar, or null. A logit that is not finite is a fault,
 // also that of a token the grammar refuses. `kept`: room for the row, holds the tokens that are left afterwards.
+// Uses ScreenBound-style 64-float SIMD block bounds (0 heap allocs after reserve, 0-ULP bit-exact):
+//   - 0 < top_k <= 256: single-pass 64-float block-max skip into an in-place O(log k) max-heap;
+//   - top_k == 0 & min_p only: 2-pass SIMD block skip with zero std::exp() calls;
+//   - top_k == 0 & top_p < 1: 2-pass SIMD zero-mass / small_lb screen + O(M) weighted quickselect.
 inline FilteredDraw draw_filtered(const float* logits, int32_t vocab_size, const uint32_t* allowed, const TokenRace& race,
                                   const TokenFilter& f, const FilteredDraw& unfiltered, std::vector<RankedToken>& kept) {
     kept.clear();
     if (unfiltered.bad) return unfiltered;
-    kept.reserve(static_cast<size_t>(vocab_size));
-    for (int32_t v = 0; v < vocab_size; ++v) {
-        if (!std::isfinite(logits[v])) return {-1, -1e300, true};
-        if (allowed == nullptr || ((allowed[v >> 5] >> (v & 31)) & 1u) != 0u) kept.push_back({logits[v], v, 0u});
+    if (vocab_size <= 0) return {};
+
+    constexpr int32_t kBlock = 64;
+    const int32_t least = float_order_bits(std::numeric_limits<float>::lowest());
+    const int32_t most  = float_order_bits(std::numeric_limits<float>::max());
+    const auto is_allowed = [allowed](int32_t v) noexcept -> bool {
+        return allowed == nullptr || ((allowed[v >> 5] >> (v & 31)) & 1u) != 0u;
+    };
+    const auto block_has_allowed = [allowed, vocab_size](int32_t first, int32_t end) noexcept -> bool {
+        if (allowed == nullptr) return true;
+        uint32_t bits = allowed[first >> 5];
+        if (end - first > 32) bits |= allowed[(first >> 5) + 1];
+        (void)vocab_size;
+        return bits != 0u;
+    };
+
+    // Fast path 1: small top_k (1..256) — single-pass 64-float SIMD block-max screen + in-place max-heap.
+    // Because v ascends strictly across blocks, every token in `kept` has id < first <= v, so any block with
+    // hi <= float_order_bits(kept.front().logit) cannot contain a token ranking ahead of the k-th best.
+    constexpr int32_t kHeapFastMaxK = 256;
+    if (f.top_k > 0 && f.top_k <= kHeapFastMaxK && f.top_k < vocab_size) {
+        const size_t k = static_cast<size_t>(f.top_k);
+        if (kept.capacity() < k) kept.reserve(k);
+        int32_t cutoff_ord = std::numeric_limits<int32_t>::min();
+        bool full = false;
+        for (int32_t first = 0; first < vocab_size; first += kBlock) {
+            const int32_t end = std::min(vocab_size, first + kBlock);
+            int32_t lo = std::numeric_limits<int32_t>::max(), hi = std::numeric_limits<int32_t>::min();
+            for (int32_t v = first; v < end; ++v) {
+                const int32_t o = float_order_bits(logits[v]);
+                lo = std::min(lo, o);
+                hi = std::max(hi, o);
+            }
+            if (lo < least || hi > most) {
+                kept.clear();
+                return {-1, -1e300, true};
+            }
+            if ((full && hi <= cutoff_ord) || !block_has_allowed(first, end)) continue;
+            for (int32_t v = first; v < end; ++v) {
+                if (!is_allowed(v)) continue;
+                const RankedToken t{logits[v], v, 0u};
+                if (!full) {
+                    kept.push_back(t);
+                    if (kept.size() == k) {
+                        std::make_heap(kept.begin(), kept.end(), ranks_ahead);
+                        full = true;
+                        cutoff_ord = float_order_bits(kept.front().logit);
+                    }
+                } else if (ranks_ahead(t, kept.front())) {
+                    // Replace worst (root) and sift down in O(log k) with zero swaps.
+                    size_t i = 0u;
+                    while (true) {
+                        const size_t l = (i << 1) + 1u;
+                        if (l >= k) break;
+                        size_t worse = l;
+                        const size_t r = l + 1u;
+                        if (r < k && ranks_ahead(kept[l], kept[r])) worse = r;
+                        if (!ranks_ahead(t, kept[worse])) break;
+                        kept[i] = kept[worse];
+                        i = worse;
+                    }
+                    kept[i] = t;
+                    cutoff_ord = float_order_bits(kept.front().logit);
+                }
+            }
+        }
+        if (kept.empty()) return {};
+        return filtered_winner(kept, race, TokenFilter{f.top_p, 0, f.min_p}, unfiltered);
+    }
+
+    // Fast path 2: no active top_k, active min_p and/or top_p — 2-pass SIMD ScreenBound without materializing all V tokens.
+    if ((f.top_k <= 0 || f.top_k >= vocab_size) && (f.top_p < 1.0f || f.min_p > 0.0f)) {
+        int32_t best_ord = std::numeric_limits<int32_t>::min();
+        int32_t min_ord  = std::numeric_limits<int32_t>::max();
+        bool has_allowed = false;
+        for (int32_t first = 0; first < vocab_size; first += kBlock) {
+            const int32_t end = std::min(vocab_size, first + kBlock);
+            int32_t lo = std::numeric_limits<int32_t>::max(), hi = std::numeric_limits<int32_t>::min();
+            for (int32_t v = first; v < end; ++v) {
+                const int32_t o = float_order_bits(logits[v]);
+                lo = std::min(lo, o);
+                hi = std::max(hi, o);
+            }
+            if (lo < least || hi > most) return {-1, -1e300, true};
+            min_ord = std::min(min_ord, lo);
+            if (allowed == nullptr) {
+                best_ord = std::max(best_ord, hi);
+                has_allowed = true;
+            } else if ((!has_allowed || hi > best_ord) && block_has_allowed(first, end)) {
+                for (int32_t v = first; v < end; ++v) {
+                    if (!is_allowed(v)) continue;
+                    const int32_t o = float_order_bits(logits[v]);
+                    if (!has_allowed || o > best_ord) {
+                        best_ord = o;
+                        has_allowed = true;
+                    }
+                }
+            }
+        }
+        if (!has_allowed) return {};
+        const float best = order_bits_to_float(best_ord);
+        const double floor = f.floor();
+        if (f.top_p >= 1.0f) {
+            // min_p-only: SIMD block skip + zero std::exp() calls.
+            int32_t bound_ord = std::numeric_limits<int32_t>::min();
+            const bool use_bound =
+                compute_ln_ratio_lower_bound_ord(best, race.inv_temp, floor, bound_ord) && (min_ord < bound_ord);
+            for (int32_t first = 0; first < vocab_size; first += kBlock) {
+                const int32_t end = std::min(vocab_size, first + kBlock);
+                if (!block_has_allowed(first, end)) continue;
+                if (use_bound) {
+                    int32_t hi = std::numeric_limits<int32_t>::min();
+                    for (int32_t v = first; v < end; ++v) hi = std::max(hi, float_order_bits(logits[v]));
+                    if (hi < bound_ord) continue;
+                }
+                for (int32_t v = first; v < end; ++v) {
+                    if (!is_allowed(v)) continue;
+                    if (race.ln_ratio(logits[v], best) >= floor) kept.push_back({logits[v], v, 0u});
+                }
+            }
+            const bool stays =
+                std::any_of(kept.begin(), kept.end(), [&](const RankedToken& t) { return t.id == unfiltered.token; });
+            return stays ? unfiltered : race.winner(kept);
+        }
+
+        // top_p < 1.0f (with optional min_p): skip zero-mass blocks (ln_ratio < -32.5) and
+        // never materialize tokens with mass < small_lb into `kept`.
+        constexpr double kZeroMassLn = -32.5;
+        const double cutoff_ln = std::max(floor, kZeroMassLn);
+        int32_t bound_ord = std::numeric_limits<int32_t>::min();
+        const bool use_bound =
+            compute_ln_ratio_lower_bound_ord(best, race.inv_temp, cutoff_ln, bound_ord) && (min_ord < bound_ord);
+        const uint64_t b0 = f.border(1ULL << 45);
+        const uint64_t small_lb =
+            (b0 > 0u && b0 < (1ULL << 45)) ? (((1ULL << 45) - b0) / static_cast<uint64_t>(vocab_size)) : 0u;
+        uint64_t total = 0u;
+        size_t n_pos = 0u;
+        for (int32_t first = 0; first < vocab_size; first += kBlock) {
+            const int32_t end = std::min(vocab_size, first + kBlock);
+            if (!block_has_allowed(first, end)) continue;
+            if (use_bound) {
+                int32_t hi = std::numeric_limits<int32_t>::min();
+                for (int32_t v = first; v < end; ++v) hi = std::max(hi, float_order_bits(logits[v]));
+                if (hi < bound_ord) continue;
+            }
+            for (int32_t v = first; v < end; ++v) {
+                if (!is_allowed(v)) continue;
+                const double ln_ratio = race.ln_ratio(logits[v], best);
+                if (ln_ratio < cutoff_ln) continue;
+                const uint64_t m = token_mass(ln_ratio);
+                total += m;
+                if (m > 0u) ++n_pos;
+                if (m >= small_lb) kept.push_back({logits[v], v, m});
+            }
+        }
+        const uint64_t border = f.border(total);
+        if (border == 0u || n_pos == 0u) {
+            kept.clear();
+            return {};
+        }
+        const uint64_t small = (total - border) / n_pos;
+        if (small > small_lb) {
+            kept.erase(std::remove_if(kept.begin(), kept.end(), [&](const RankedToken& t) { return t.mass < small; }),
+                       kept.end());
+        }
+        select_top_p_prefix(kept, border);
+        const bool stays =
+            std::any_of(kept.begin(), kept.end(), [&](const RankedToken& t) { return t.id == unfiltered.token; });
+        return stays ? unfiltered : race.winner(kept);
+    }
+
+    // Fallback: large top_k > 256 (or unfiltered call) — SIMD finite check + full materialize.
+    if (kept.capacity() < static_cast<size_t>(vocab_size)) kept.reserve(static_cast<size_t>(vocab_size));
+    for (int32_t first = 0; first < vocab_size; first += kBlock) {
+        const int32_t end = std::min(vocab_size, first + kBlock);
+        int32_t lo = std::numeric_limits<int32_t>::max(), hi = std::numeric_limits<int32_t>::min();
+        for (int32_t v = first; v < end; ++v) {
+            const int32_t o = float_order_bits(logits[v]);
+            lo = std::min(lo, o);
+            hi = std::max(hi, o);
+        }
+        if (lo < least || hi > most) {
+            kept.clear();
+            return {-1, -1e300, true};
+        }
+        if (!block_has_allowed(first, end)) continue;
+        for (int32_t v = first; v < end; ++v) {
+            if (is_allowed(v)) kept.push_back({logits[v], v, 0u});
+        }
     }
     return filtered_winner(kept, race, f, unfiltered);
 }

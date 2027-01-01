@@ -11,7 +11,7 @@
 //             with Attention/MoE GEMMs, 100% hidden behind RoCE wire latency!).
 //           * Fuses `Ring Reduce4 (1-hop FP32)` / `Ring Unpack (2-round BF16-AG)`
 //             directly with `dspark_mhc_post_update_norm_quant_256t` across ALL
-//             `M_d = 1..128`, preserving Layer-0 `DEDUP_IN` (`B+1 -> B*blk`) and
+//             `M_d = 1..192` (`kMaxVerifyRows`), preserving Layer-0 `DEDUP_IN` (`B+1 -> B*blk`) and
 //             Layer-2 `WRITE_X_PRE` (`d_o_local_` confidence tap) with 0 ULP diffs!
 //   17F.2 — Prologue `commit_dspark_window_from_batch` + Coalesced Metadata H2D:
 //           * Defers step-t `commit_dspark_window_from_batch` into a bucketed
@@ -70,7 +70,7 @@ namespace ds41::dspark_p17f {
 
 inline constexpr int kMaxMetaBatch   = ds41::kMaxActiveRequests;
 inline constexpr int kMaxMetaDraftM  = ds41::kDsparkRouterRows;
-inline constexpr int kMaxMhcRingRows = 128;
+inline constexpr int kMaxMhcRingRows = ds41::kMaxVerifyRows;
 static_assert(kMaxMetaDraftM == 256 && kMaxMetaBatch + 1 <= 256);
 inline constexpr int kMaxMetaCommit  = 128;             // kSwaWindow = 128
 
@@ -445,7 +445,7 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_pred_kernel(
 
 // ============================================================================
 // 3. Fused Ring-Reduce4 / Ring-Unpack-BF16AG + DSpark mHC Epilogue
-//    Supports ALL M = 1..128, Layer-0 DEDUP_IN, WRITE_FP8, and WRITE_X_PRE!
+//    Supports ALL M = 1..192 (`kMaxVerifyRows`), Layer-0 DEDUP_IN, WRITE_FP8, and WRITE_X_PRE!
 //    100% 0-ULP bit-exact with `ring_allreduce_f32 + dspark_mhc_post_update_norm_quant_256t`!
 // ============================================================================
 
