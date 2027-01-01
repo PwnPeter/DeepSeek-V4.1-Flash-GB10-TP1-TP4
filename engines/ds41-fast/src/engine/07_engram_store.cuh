@@ -2806,7 +2806,7 @@ private:
             if (!lease) return false;
             const size_t max_slab_pages = lease.bytes() / ds41::engram::kPageBytes;
             if (max_slab_pages == 0u) return false;
-            const uint64_t read_t0 = stall_log_ ? ds41::engram_stall::now_ns() : 0u;
+            const uint64_t read_t0 = ds41::engram_stall::now_ns();
 
             if (ls.is_packed4k) {
                 if (coalesce_enabled_) {
@@ -3012,6 +3012,18 @@ private:
                     copy_from_pages(ls.s_file_off + gid * ds41::engram::kPhysicalScaleBytes,
                                     dst264 + ds41::engram::kPhysicalFp8Bytes, ds41::engram::kPhysicalScaleBytes);
                 }
+            }
+            const uint64_t read_end_ns = ds41::engram_stall::now_ns();
+            ds41::engram_stall::SlowReadAlert slow_alert{};
+            if (slow_read_watch_.observe(
+                    ds41::kEngramLayers[li],
+                    read_end_ns,
+                    read_end_ns >= read_t0 ? (read_end_ns - read_t0) : 0u,
+                    static_cast<uint64_t>(sc.miss_indices.size()),
+                    slow_alert)) {
+                char slow_line[256];
+                (void)ds41::engram_stall::format_slow_read_line(slow_line, sizeof(slow_line), rank_, slow_alert);
+                std::fputs(slow_line, stderr);
             }
         }
         if (stall_log_ && li == 0) stall_.rows_local(ds41::engram_stall::now_ns(), sc.miss_indices.size());
@@ -5472,6 +5484,7 @@ private:
     bool commit_pool_ = false; // DS41_ENGRAM_COMMIT_POOL, one and two nodes
     ds41::engram_stall::PrefillWaits prefill_waits_;
     ds41::engram_stall::Recorder stall_;
+    ds41::engram_stall::SlowReadWatch slow_read_watch_;
     static_assert(ds41::engram_stall::kMaxSlotIds == ds41::kMaxSlots);
     struct ActiveCacheOpGuard {
         std::atomic<uint32_t>& counter;

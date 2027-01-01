@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <thread>
@@ -420,6 +422,50 @@ static void prefill_line() {
     CHECK(es::format_prefill_line(text, sizeof(text), 3, big) < static_cast<int>(sizeof(text)));
 }
 
+static void slow_read_watch() {
+    constexpr uint64_t kSec = 1000000000ULL;
+    es::SlowReadWatch w;
+    es::SlowReadAlert a{};
+
+    // Fast reads and healthy long prefill (393,216 rows in 39 s = 10,082 rows/s >= 5,000) stay silent.
+    CHECK(!w.observe(1, 10 * kSec, 2 * kSec, 24, a) == false); // 2 s / 24 rows = 12 rows/s < 500 -> decode stall!
+    // Use fresh watch for clean quiet-window assertions.
+    es::SlowReadWatch w2;
+    CHECK(!w2.observe(1, 10 * kSec, 5000000ULL, 24, a));          // 5 ms decode -> healthy
+    CHECK(!w2.observe(1, 20 * kSec, 39 * kSec, 393216, a));       // 39 s healthy prefill (10,082 rows/s)
+    CHECK(!w2.observe(1, 30 * kSec, 4 * kSec, 4000, a));          // < 5 s prefill window (>256 rows)
+
+    // Slow prefill: 12,000 rows in 6 s = 2,000 rows/s < 5,000 -> emits alert with unlogged_waits=0.
+    CHECK(w2.observe(14, 100 * kSec, 6 * kSec, 12000, a));
+    CHECK(a.layer == 14 && a.waited_ms == 6000 && a.rows == 12000 && a.rows_per_s == 2000 && a.unlogged_waits == 0);
+    char line[256];
+    const int len = es::format_slow_read_line(line, sizeof(line), 2, a);
+    const std::string want =
+        "[ds41_engram] event=engram_reads_slow rank=2 layer=14 waited_ms=6000 rows=12000 rows_per_s=2000 unlogged_waits=0\n";
+    CHECK(line == want && len == static_cast<int>(want.size()));
+
+    // Inside 60 s quiet window: suppressed and counted in unlogged_waits.
+    CHECK(!w2.observe(1, 110 * kSec, 5 * kSec, 5000, a));         // 1,000 rows/s -> suppressed (#1)
+    CHECK(!w2.observe(1, 159 * kSec, 1200000000ULL, 24, a));      // 1.2 s decode stall -> suppressed (#2)
+    CHECK(!w2.observe(1, 159 * kSec, 1000000ULL, 24, a));         // healthy read does NOT increment unlogged
+
+    // At 160 s (quiet expired): emits next slow alert with unlogged_waits=2 and resets counter.
+    CHECK(w2.observe(1, 160 * kSec, 1500000000ULL, 30, a));       // 20 rows/s decode stall
+    CHECK(a.layer == 1 && a.waited_ms == 1500 && a.rows == 30 && a.rows_per_s == 20 && a.unlogged_waits == 2);
+    CHECK(w2.observe(14, 220 * kSec, 10 * kSec, 10000, a));
+    CHECK(a.unlogged_waits == 0);
+
+    // Worst-case integer widths still fit the 256-byte line buffer cleanly.
+    es::SlowReadAlert big{14, ~0ULL, ~0ULL, ~0ULL, ~0ULL};
+    CHECK(es::format_slow_read_line(line, sizeof(line), -2147483647, big) < static_cast<int>(sizeof(line)));
+
+    // Source wiring contract in src/engine/07_engram_store.cuh.
+    std::ifstream in("src/engine/07_engram_store.cuh");
+    std::string store((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(store.find("slow_read_watch_") != std::string::npos);
+    CHECK(store.find("format_slow_read_line") != std::string::npos);
+}
+
 int main() {
     char path[] = "/tmp/ds41_engram_stall_XXXXXX";
     const int fd = ::mkstemp(path);
@@ -440,6 +486,7 @@ int main() {
     recorder_threads();
     line_format();
     prefill_line();
+    slow_read_watch();
     ::unlink(path);
     std::puts("test_engram_stall_host: OK");
     return 0;

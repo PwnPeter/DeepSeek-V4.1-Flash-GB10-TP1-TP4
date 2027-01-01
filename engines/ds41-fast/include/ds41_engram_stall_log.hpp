@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <numeric>
 
 namespace ds41::engram_stall {
@@ -303,6 +304,88 @@ private:
     std::atomic<uint64_t> local_ns_{0u};
     std::atomic<uint64_t> slowest_read_ns_{0u};
     std::atomic<uint64_t> draft_to_submit_ns_{0u};
+};
+
+// Always-on, zero-overhead slow Engram NVMe read detector (clean-room port of
+// gufo-org/gufo #2770, MIT, commit 01cc695c): logs when a throttled/busy drive
+// delivers < 5,000 rows/s over a >= 5 s read window (or stalls a small decode
+// batch >= 1 s at < 500 rows/s), rate-limited to one warning per 60 s with an
+// `unlogged_waits` rollup counter. Fast reads skip the mutex completely.
+struct SlowReadConfig {
+    uint64_t prefill_window_ns     = 5000000000ULL;  // 5 s (gufo #2770)
+    uint64_t min_rows_per_s        = 5000ULL;        // healthy NVMe >= 10,000 rows/s
+    uint64_t decode_stall_ns       = 1000000000ULL;  // 1 s single decode miss stall
+    uint64_t decode_max_rows       = 256ULL;
+    uint64_t decode_min_rows_per_s = 500ULL;
+    uint64_t quiet_ns              = 60000000000ULL; // 60 s rate limit
+};
+
+struct SlowReadAlert {
+    int      layer = -1;
+    uint64_t waited_ms = 0u;
+    uint64_t rows = 0u;
+    uint64_t rows_per_s = 0u;
+    uint64_t unlogged_waits = 0u;
+};
+
+inline int format_slow_read_line(char* out, size_t cap, int rank, const SlowReadAlert& a) noexcept {
+    return std::snprintf(out, cap,
+        "[ds41_engram] event=engram_reads_slow rank=%d layer=%d waited_ms=%llu rows=%llu "
+        "rows_per_s=%llu unlogged_waits=%llu\n",
+        rank, a.layer,
+        static_cast<unsigned long long>(a.waited_ms),
+        static_cast<unsigned long long>(a.rows),
+        static_cast<unsigned long long>(a.rows_per_s),
+        static_cast<unsigned long long>(a.unlogged_waits));
+}
+
+class SlowReadWatch {
+public:
+    explicit SlowReadWatch(SlowReadConfig cfg = {}) noexcept : cfg_(cfg) {}
+
+    // Fast-path check (zero locks, zero atomics): returns false immediately for healthy reads.
+    bool is_slow(uint64_t waited_ns, uint64_t rows, uint64_t& out_rows_per_s) const noexcept {
+        out_rows_per_s = 0u;
+        if (rows == 0u || waited_ns == 0u) return false;
+        const uint64_t min_trigger = std::min(cfg_.prefill_window_ns, cfg_.decode_stall_ns);
+        if (waited_ns < min_trigger) return false;
+        const double sec = static_cast<double>(waited_ns) * 1e-9;
+        const uint64_t rps = (sec > 0.0) ? static_cast<uint64_t>(static_cast<double>(rows) / sec) : 0u;
+        out_rows_per_s = rps;
+        if (waited_ns >= cfg_.prefill_window_ns && rps < cfg_.min_rows_per_s) return true;
+        if (rows <= cfg_.decode_max_rows && waited_ns >= cfg_.decode_stall_ns &&
+            rps < cfg_.decode_min_rows_per_s) {
+            return true;
+        }
+        return false;
+    }
+
+    // Thread-safe rate-limited slow-read recorder. Returns true iff `out` should be logged.
+    bool observe(int layer, uint64_t now_ns, uint64_t waited_ns, uint64_t rows, SlowReadAlert& out) noexcept {
+        uint64_t rps = 0u;
+        if (!is_slow(waited_ns, rows, rps)) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (has_quiet_ && now_ns < quiet_until_ns_) {
+            ++unlogged_;
+            return false;
+        }
+        has_quiet_ = true;
+        quiet_until_ns_ = now_ns + cfg_.quiet_ns;
+        out.layer = layer;
+        out.waited_ms = waited_ns / 1000000ULL;
+        out.rows = rows;
+        out.rows_per_s = rps;
+        out.unlogged_waits = unlogged_;
+        unlogged_ = 0u;
+        return true;
+    }
+
+private:
+    SlowReadConfig cfg_;
+    std::mutex     mu_;
+    bool           has_quiet_ = false;
+    uint64_t       quiet_until_ns_ = 0u;
+    uint64_t       unlogged_ = 0u;
 };
 
 } // namespace ds41::engram_stall
