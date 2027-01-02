@@ -188,6 +188,12 @@ void rt_lm_head_local_argmax_kernel(const float* logits, const uint64_t* seeds, 
         id[i]    = r.token_id;
     }
 }
+template <bool HasGrammarMask = false>
+void launch_rt_lm_head_local_argmax(const float* logits, const uint64_t* seeds, const uint64_t* pos, const float* temps, double* score,
+                                    int32_t* id, int n, int rows, int offset, double*, int32_t*, bool, cudaStream_t,
+                                    const uint16_t* hidden, const uint32_t* masks, const uint8_t* active, int words) {
+    rt_lm_head_local_argmax_kernel<HasGrammarMask>(logits, seeds, pos, temps, score, id, n, rows, offset, hidden, masks, active, words);
+}
 void rt_lm_head_pack_arg_cands_kernel(const double* score, const int32_t* id, DistributedArgmaxCandidate* best, int n) {
     for (int i = 0; i < n; ++i) best[i] = {score[i], id[i], 0};
 }
@@ -267,6 +273,9 @@ public:
     MaskedDrawHost*   h_masked_ = host.get();
     float* d_masked_logits_ = nullptr;
     float* h_row_logits_    = nullptr;
+    double* d_argmax_split_scores_ = nullptr;
+    int32_t* d_argmax_split_ids_ = nullptr;
+    bool lmhead_split_argmax_enabled_ = true;
 };
 #include "filtered_spec_runtime.inc"
 

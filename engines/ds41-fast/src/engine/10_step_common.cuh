@@ -3339,6 +3339,11 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     const bool has_avail = read_proc_memavailable_mib(avail_mib);
     const bool local_pressure = !has_avail ||
         static_cast<uint64_t>(avail_mib) < std::max<uint64_t>(floor_mib + pressure_margin_mib, want_avail_mib);
+    // Raw OS host-memory pressure excluding the virtual +1,280 MiB lazy-Vision reservation
+    // (handled on demand by make_room_for_vision_locked). Prevents TP1/TP2 auto-cap runs from
+    // evicting warm parked prefixes or pausing KV slab refills between long-context bursts.
+    const bool raw_local_pressure = !has_avail ||
+        static_cast<uint64_t>(avail_mib) < std::max<uint64_t>(floor_mib + vcfg.pressure_margin_mib, want_avail_mib);
 
     const bool idle = engine->reqs.empty();
     int reserved_free_pages = 0;
@@ -3400,8 +3405,9 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     pool.vmm_state().plan_shrink_slabs(
         vcfg, under_pressure, idle, force_now ? static_cast<uint64_t>(vcfg.shrink_cooldown_ms) : elapsed_ms,
         slabs, reserved_free_pages);
+    const bool cooldown_elapsed = elapsed_ms >= static_cast<uint64_t>(vcfg.shrink_cooldown_ms);
     if (ds41::kv_vmm::should_evict_idle_parked_under_pressure(
-            idle, under_pressure, force_now, slabs.empty(),
+            idle, raw_local_pressure && cooldown_elapsed, force_now, slabs.empty(),
             pool.vmm_state().mapped_slabs(), engine->parked_mgr.parked_count())) {
         const auto keep_slots = engine->vision_waiting_prefixes.slots(/*only_needed=*/false, now);
         while (slabs.empty() && pool.vmm_state().mapped_slabs() > 1) {
@@ -3435,7 +3441,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     }
     bool committed = false;
     const bool ok = kv_vmm_apply_sync_locked(engine, cmd, slabs, &committed);
-    if (ok && committed && under_pressure) {
+    if (ok && committed && raw_local_pressure) {
         engine->kv_vmm_grow_pace.note_pressure_shrink(std::chrono::steady_clock::now());
     }
     return ok;

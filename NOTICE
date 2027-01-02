@@ -6,12 +6,16 @@ elimination across SM 12.1a hot kernels, fast adapt_blk speculative warmup,
 CU_MEM_HOST_NUMA RoCE transport staging, full native open 2-cable TP3 chain
 serving with Vision RoCE forwarding (DS41_TP3_CHAIN2=1), ScreenBound-inspired
 exact 0-ULP top_p/top_k/min_p CPU sampler fast paths, 128-bit streaming
-ld.global.cs argmax/entropy vectorization, opt-in stable-thinking prefix
-encoding, multi-stage Docker/Podman container recipe, custom SM 12.1a CUDA
+ld.global.cs argmax/entropy vectorization, split-vocab multi-CTA local argmax
+(S=2..16, 0-ULP, CUDA-Graph capturable), bounded 256 MiB concurrent Vision
+pixel-decode memory semaphore with batched glibc malloc_trim(0) host-heap
+reclamation, always-on zero-overhead Engram slow-NVMe read watch, raw-host-pressure
+KV VMM idle parked-slot relief & post-shrink refill pause, opt-in stable-thinking
+prefix encoding, multi-stage Docker/Podman container recipe, custom SM 12.1a CUDA
 kernels, 8-way scan-resistant SLRU Disk-Engram row caching, 2-cable net-sircl
 TP3 runtime integration, build/launch/benchmark scripts, test suites, visual
 assets, and documentation added or modified in this repository are
-Copyright (c) 2026 PwnPeter.
+Copyright (c) 2026-2027 PwnPeter.
 
 License Breakdown:
 - engines/ds41-fast/: MIT License (see engines/ds41-fast/LICENSE and
@@ -89,3 +93,15 @@ Built upon and compatible with the following open-source upstream projects:
   Clean-room inspiration for the worker idle-housekeeping zero-spin guard
   preventing idle control housekeeping commands from arming the busy-spin loop.
   https://github.com/PlusTen-AI/Mistral-5-Flash-TP2
+
+- sgl-project/sglang (Apache-2.0):
+  Clean-room inspiration for split-vocab multi-CTA local argmax across wide
+  low-M decode rows (`DS41_LMHEAD_SPLIT_ARGMAX=1`, 4.5 KiB fixed-address scratch,
+  100% CUDA-Graph capturable, 0-ULP exact greedy & Philox4x32 Gumbel-Max).
+  https://github.com/sgl-project/sglang
+
+- gufo-org/gufo (MIT):
+  Clean-room inspiration for the always-on lock-free Engram slow-NVMe read watch
+  (`SlowReadWatch`) and host-pressure KV VMM post-shrink refill pause & sustained
+  idle parked-slot reclamation.
+  https://github.com/gufo-org/gufo

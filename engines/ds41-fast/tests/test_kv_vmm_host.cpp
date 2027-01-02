@@ -2809,6 +2809,11 @@ static void test_pressure_shrink_refill_pause_and_idle_evict() {
     std::string common((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     REQ_CHECK(common.find("should_evict_idle_parked_under_pressure") != std::string::npos);
     REQ_CHECK(common.find("note_pressure_shrink") != std::string::npos);
+    // Regression guard: idle parked eviction and post-shrink refill pause MUST gate on
+    // raw_local_pressure (excluding the virtual +1,280 MiB lazy-Vision reservation) and
+    // cooldown_elapsed so TP1/TP2 auto-cap long-context bursts are never throttled.
+    REQ_CHECK(common.find("raw_local_pressure && cooldown_elapsed") != std::string::npos);
+    REQ_CHECK(common.find("if (ok && committed && raw_local_pressure)") != std::string::npos);
 }
 
 } // namespace
